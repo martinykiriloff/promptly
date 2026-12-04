@@ -12,7 +12,7 @@ jobs:
   publish:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Publish site/ to the gh-pages branch
         uses: peaceiris/actions-gh-pages@v4
         with:

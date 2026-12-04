@@ -2,6 +2,8 @@ name: release
 on:
   push:
     tags: ["v*"]
+  # A manual run builds and tests everything but publishes nothing.
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -10,7 +12,24 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # The in-app updater compares the tag with the running version, so a tag
+  # that doesn't match Cargo.toml would be offered as an update forever.
+  version:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Tag matches the Cargo.toml version
+        if: github.ref_type == 'tag'
+        run: |
+          v=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -1)
+          # v2026.10 is the tag for 2026.10.0.
+          if [ "$GITHUB_REF_NAME" != "v$v" ] && [ "$GITHUB_REF_NAME" != "v${v%.0}" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME doesn't match version $v in Cargo.toml."
+            exit 1
+          fi
+
   macos:
+    needs: version
     # Intel runner cross-compiling for Apple silicon: arm64 runners are often
     # unavailable for long stretches.
     runs-on: macos-15-intel
@@ -25,11 +44,14 @@ jobs:
       APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
       APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin
       - uses: Swatinem/rust-cache@v2
+      # Native (Intel) tests: the Apple silicon build can't run on this runner.
+      - name: Test
+        run: cargo test --workspace --release
       - name: Signing keychain (Developer ID)
         if: env.MACOS_CERT_P12 != '' && env.MACOS_SIGN_IDENTITY != ''
         run: |
@@ -56,6 +78,15 @@ jobs:
         run: echo "::notice::No Developer ID secrets; building an unsigned Promptly.app."
       - name: Build Promptly.app (Apple silicon)
         run: ./scripts/bundle-macos.sh
+      - name: Check the binaries are Apple silicon
+        run: |
+          for b in promptly promptly-ctl; do
+            archs=$(lipo -archs "target/release/Promptly.app/Contents/MacOS/$b")
+            if [ "$archs" != arm64 ]; then
+              echo "::error::$b is built for '$archs', not arm64."
+              exit 1
+            fi
+          done
       - name: Verify signature
         if: env.APPLE_SIGN_IDENTITY != ''
         run: |
@@ -68,12 +99,13 @@ jobs:
         run: |
           cd target/release
           ditto -c -k --keepParent Promptly.app "Promptly-${GITHUB_REF_NAME}-macos-arm64.zip"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: macos
           path: target/release/Promptly-*-macos-arm64.zip
 
   linux:
+    needs: version
     strategy:
       matrix:
         include:
@@ -83,13 +115,15 @@ jobs:
             arch: arm64
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build deps
         run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libfontconfig1-dev libgtk-3-dev
       - name: Build
         run: cargo build --release --workspace
+      - name: Test
+        run: cargo test --workspace --release
       - name: Package tarball and .deb
         run: |
           cargo install cargo-deb --locked
@@ -97,23 +131,33 @@ jobs:
           mkdir -p dist
           cp target/debian/*.deb dist/
           tar -C target/release -czf "dist/promptly-${GITHUB_REF_NAME}-linux-${{ matrix.arch }}.tar.gz" promptly promptly-ctl
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: linux-${{ matrix.arch }}
           path: dist/*
 
   publish:
     needs: [macos, linux]
+    if: github.event_name == 'push'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      # The release notes are the tag message after its title line.
+      # (checkout leaves the tag lightweight, so fetch the annotated one.)
+      - name: Release notes from the tag
+        run: |
+          git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
+          git tag -l --format='%(contents:body)' "$GITHUB_REF_NAME" > "$RUNNER_TEMP/notes.md"
+          cat "$RUNNER_TEMP/notes.md"
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
       - name: Checksums (verified by the in-app updater)
         run: cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           name: Promptly ${{ github.ref_name }}
+          body_path: ${{ runner.temp }}/notes.md
           files: dist/*
           generate_release_notes: true

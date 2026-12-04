@@ -1,7 +1,16 @@
 name: ci
 on:
+  # Branch pushes only: a release tag runs the release workflow, which tests too.
   push:
+    branches: [main]
   pull_request:
+  workflow_dispatch:
+
+# A newer push supersedes an older run, so they don't queue for the same
+# scarce macOS runners.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -15,7 +24,7 @@ jobs:
         os: [macos-15, ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
@@ -33,23 +42,23 @@ jobs:
 
   # Renders real UI states offscreen (Metal) and keeps the images, so a
   # visual regression shows up as a changed screenshot on every push.
+  # GitHub's hosted macOS runners have no Metal device, so this runs only
+  # when the SCREENSHOT_RUNNER repository variable names a runner that has
+  # one (e.g. a self-hosted Mac).
   screenshots:
-    runs-on: macos-15
+    if: vars.SCREENSHOT_RUNNER != ''
+    runs-on: ${{ vars.SCREENSHOT_RUNNER }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: GPU check
-        id: gpu
         run: |
-          if system_profiler SPDisplaysDataType | grep -q "Metal"; then
-            echo "ok=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "::notice::No Metal device on this runner; screenshot tests skipped."
-            echo "ok=false" >> "$GITHUB_OUTPUT"
+          if ! system_profiler SPDisplaysDataType | grep -q "Metal"; then
+            echo "::error::No Metal device on runner '${{ vars.SCREENSHOT_RUNNER }}'."
+            exit 1
           fi
       - name: Screenshot tests
-        if: steps.gpu.outputs.ok == 'true'
         env:
           PROMPTLY_SHOTS: ${{ runner.temp }}/shots
         run: |
@@ -57,8 +66,8 @@ jobs:
           git config --global user.name CI
           cargo test -p promptly -- --ignored --test-threads=1 \
             shots::themes_and_commits shots::settings_pages shots::light_theme_pages
-      - uses: actions/upload-artifact@v4
-        if: always() && steps.gpu.outputs.ok == 'true'
+      - uses: actions/upload-artifact@v7
+        if: always()
         with:
           name: screenshots
           path: ${{ runner.temp }}/shots/*.png
