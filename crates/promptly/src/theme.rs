@@ -52,6 +52,25 @@ const SPECS: &[Spec] = &[
             0x6e7681, 0xff7b72, 0x56d364, 0xe3b341, 0x79c0ff, 0xd2a8ff, 0x56d4dd, 0xf0f6fc,
         ],
     },
+    // Light companion to "Promptly", for macOS Light mode: Apple's light
+    // greys, Claude's orange darkened to read on white.
+    Spec {
+        name: "Promptly Light",
+        light: true,
+        bg: 0xffffff,
+        sidebar: 0xf5f5f7,
+        panel: 0xfafafa,
+        border: 0xe3e3e8,
+        text: 0x1d1d1f,
+        muted: 0x6e6e73,
+        accent: 0xc15f3c,
+        selection: 0xf4d9cc,
+        fg: 0x1d1d1f,
+        ansi: [
+            0x24292f, 0xcf222e, 0x116329, 0x7d4e00, 0x0969da, 0x8250df, 0x1b7c83, 0x6e7781,
+            0x57606a, 0xa40e26, 0x1a7f37, 0x633c01, 0x218bff, 0xa475f9, 0x3192aa, 0x8c959f,
+        ],
+    },
     Spec {
         name: "GitHub Dark",
         light: false,
@@ -349,6 +368,11 @@ pub fn current() -> &'static Palette {
     }
 }
 
+/// A theme by name.
+pub fn find(name: &str) -> Option<&'static Palette> {
+    REGISTRY.read().iter().find(|p| p.name == name).copied()
+}
+
 /// Every theme, in menu order.
 pub fn all() -> Vec<&'static Palette> {
     REGISTRY.read().clone()
@@ -445,6 +469,8 @@ fn file_for(name: &str) -> String {
 }
 
 pub const DEFAULT: &str = "Promptly";
+/// The theme for macOS Light mode until the user picks another.
+pub const DEFAULT_LIGHT: &str = "Promptly Light";
 
 #[allow(non_snake_case)]
 pub fn BG() -> Rgb {

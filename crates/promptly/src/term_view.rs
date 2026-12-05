@@ -73,6 +73,34 @@ pub struct ViewOutput {
     /// Typing that belongs in the composer (Claude's own input is hidden).
     /// `Some("")` means "just focus the composer".
     pub redirect: Option<String>,
+    /// A right-click menu command the app carries out.
+    pub menu: Option<TermMenu>,
+}
+
+/// Right-click menu commands that need the app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TermMenu {
+    Paste,
+    Find,
+    SplitRight,
+    SplitDown,
+}
+
+/// Select the whole buffer, scrollback included.
+fn select_all<T>(term: &mut alacritty_terminal::Term<T>) {
+    let grid = term.grid();
+    let (top, bottom, last) = (
+        grid.topmost_line(),
+        grid.bottommost_line(),
+        grid.last_column(),
+    );
+    let mut sel = Selection::new(
+        SelectionType::Simple,
+        Point::new(top, Column(0)),
+        Side::Left,
+    );
+    sel.update(Point::new(bottom, last), Side::Right);
+    term.selection = Some(sel);
 }
 
 pub struct ViewOptions {
@@ -271,6 +299,69 @@ pub fn show(ui: &mut egui::Ui, pane: &Pane, st: &mut ViewState, opts: &ViewOptio
         }
     }
 
+    // ------------------------------------------------------------ hover
+    // An I-beam over text, as in Terminal; holding ⌘ (Ctrl elsewhere) over a
+    // URL or path underlines it and shows it can be clicked.
+    let mut link_underline = None;
+    if resp.hovered()
+        && !report_mouse
+        && let Some(pos) = resp.hover_pos()
+    {
+        let mut icon = egui::CursorIcon::Text;
+        if mods.command {
+            let (point, _) = to_point(pos, term.grid().display_offset(), hidden);
+            if let Some((_, a, b)) = link_span(&term, point) {
+                let top = rect.min.y + ((pos.y - rect.min.y) / cell.y).floor() * cell.y;
+                let y = top + cell.y - 1.5;
+                link_underline = Some([
+                    pos2(rect.min.x + a as f32 * cell.x, y),
+                    pos2(rect.min.x + (b + 1) as f32 * cell.x, y),
+                ]);
+                icon = egui::CursorIcon::PointingHand;
+            }
+        }
+        ui.ctx().set_cursor_icon(icon);
+    }
+
+    // ------------------------------------------------------------ menu
+    // Programs that use the mouse (vim, htop) get right-clicks themselves.
+    if !report_mouse {
+        let has_sel = term.selection.as_ref().is_some_and(|s| !s.is_empty());
+        resp.context_menu(|ui| {
+            ui.set_min_width(200.0);
+            if ui.add_enabled(has_sel, egui::Button::new("Copy")).clicked() {
+                out.copy = term.selection_to_string();
+                ui.close();
+            }
+            if ui.button("Paste").clicked() {
+                out.menu = Some(TermMenu::Paste);
+                ui.close();
+            }
+            if ui.button("Select All").clicked() {
+                select_all(&mut term);
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Find…").clicked() {
+                out.menu = Some(TermMenu::Find);
+                ui.close();
+            }
+            if ui.button("Clear Scrollback").clicked() {
+                term.grid_mut().clear_history();
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Split Right").clicked() {
+                out.menu = Some(TermMenu::SplitRight);
+                ui.close();
+            }
+            if ui.button("Split Down").clicked() {
+                out.menu = Some(TermMenu::SplitDown);
+                ui.close();
+            }
+        });
+    }
+
     // ------------------------------------------------------------ wheel
     if resp.hovered() {
         let delta = ui.input(|i| i.smooth_scroll_delta.y);
@@ -315,6 +406,14 @@ pub fn show(ui: &mut egui::Ui, pane: &Pane, st: &mut ViewState, opts: &ViewOptio
                     modifiers,
                     ..
                 } => {
+                    if cfg!(target_os = "macos")
+                        && modifiers.mac_cmd
+                        && !modifiers.shift
+                        && key == egui::Key::A
+                    {
+                        select_all(&mut term);
+                        continue;
+                    }
                     if modifiers.mac_cmd || (modifiers.command && modifiers.shift) {
                         continue; // app shortcuts
                     }
@@ -604,6 +703,9 @@ pub fn show(ui: &mut egui::Ui, pane: &Pane, st: &mut ViewState, opts: &ViewOptio
             });
         }
     }
+    if let Some(line) = link_underline {
+        painter.line_segment(line, Stroke::new(1.0, theme::BLUE()));
+    }
     if display_offset > 0 {
         let label = format!("↑ {display_offset} lines");
         painter.text(
@@ -791,26 +893,42 @@ fn mouse_report(
 
 /// OSC 8 hyperlink at a point, or a URL / path detected in the line text.
 fn link_at<T>(term: &alacritty_terminal::Term<T>, p: Point) -> Option<String> {
+    link_span(term, p).map(|(link, ..)| link)
+}
+
+/// The link at a point and the columns it covers on that row.
+fn link_span<T>(term: &alacritty_terminal::Term<T>, p: Point) -> Option<(String, usize, usize)> {
     let row = &term.grid()[p.line];
-    if let Some(h) = row[p.column].hyperlink() {
-        return Some(h.uri().to_string());
-    }
     let cols = term.columns();
+    let i = p.column.0.min(cols.saturating_sub(1));
+    if let Some(h) = row[Column(i)].hyperlink() {
+        let same = |k: usize| {
+            row[Column(k)]
+                .hyperlink()
+                .is_some_and(|o| o.uri() == h.uri())
+        };
+        let start = (0..=i).rev().take_while(|&k| same(k)).last()?;
+        let end = (i..cols).take_while(|&k| same(k)).last()?;
+        return Some((h.uri().to_string(), start, end));
+    }
     let chars: Vec<char> = (0..cols).map(|c| row[Column(c)].c).collect();
     let is_sep = |c: char| c.is_whitespace() || "\"'<>()[]{}`".contains(c);
-    let i = p.column.0.min(cols.saturating_sub(1));
     if is_sep(chars[i]) {
         return None;
     }
     let start = (0..=i).rev().take_while(|&k| !is_sep(chars[k])).last()?;
     let end = (i..cols).take_while(|&k| !is_sep(chars[k])).last()?;
     let word: String = chars[start..=end].iter().collect();
-    let word = word.trim_end_matches(['.', ',', ':', ';']).to_string();
+    let trimmed = word.trim_end_matches(['.', ',', ':', ';']);
+    let end = end - (word.chars().count() - trimmed.chars().count());
     let is_url = ["http://", "https://", "file://", "mailto:"]
         .iter()
-        .any(|s| word.starts_with(s));
-    let is_path = word.starts_with('/') || word.starts_with("~/") || word.starts_with("./");
-    (is_url || is_path).then_some(word)
+        .any(|s| trimmed.starts_with(s));
+    let is_path = trimmed.starts_with('/')
+        || trimmed.starts_with("~/")
+        || trimmed.starts_with("./")
+        || trimmed.starts_with("../");
+    (is_url || is_path).then(|| (trimmed.to_string(), start, end))
 }
 
 #[cfg(test)]

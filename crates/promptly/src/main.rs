@@ -7,6 +7,7 @@ mod composer;
 mod events;
 mod fonts;
 mod input;
+mod menu;
 mod notify;
 mod pty;
 mod record;
@@ -72,6 +73,7 @@ fn main() -> eframe::Result<()> {
         let _ = promptly_core::crash::save_in(&promptly_core::crash::dir(), &report);
         default_hook(info);
     }));
+    menu::enable();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Promptly")

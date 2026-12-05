@@ -255,6 +255,88 @@ const ACTIONS: &[(Action, &str, &str, &str)] = &[
     ),
 ];
 
+/// An image shown by [`App::preview_image`].
+struct ImagePreview {
+    path: PathBuf,
+    bytes: u64,
+    /// Filled by the decoding thread: the pixels to show, and the image's
+    /// own size (the pixels are smaller if it was too big for the GPU).
+    #[allow(clippy::type_complexity)]
+    decoded: Arc<Mutex<Option<Result<(egui::ColorImage, [usize; 2]), String>>>>,
+    texture: Option<egui::TextureHandle>,
+    size: Option<[usize; 2]>,
+    error: Option<String>,
+}
+
+/// The local file a terminal link points at, if it is one: an absolute
+/// path, `~/…`, `./…` or `../…` (from the session's folder), or `file://`.
+fn local_path(target: &str, cwd: Option<&Path>) -> Option<PathBuf> {
+    if let Some(rest) = target.strip_prefix("file://") {
+        // file://host/path: the path starts at the first slash.
+        let path = &rest[rest.find('/')?..];
+        return Some(PathBuf::from(percent_decode(path)));
+    }
+    if let Some(rest) = target.strip_prefix("~/") {
+        return Some(promptly_core::paths::home().join(rest));
+    }
+    if target.starts_with('/') {
+        return Some(PathBuf::from(target));
+    }
+    if target.starts_with("./") || target.starts_with("../") {
+        return cwd.map(|d| d.join(target));
+    }
+    None
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        match (
+            b[i],
+            b.get(i + 1).and_then(|c| hex(*c)),
+            b.get(i + 2).and_then(|c| hex(*c)),
+        ) {
+            (b'%', Some(h), Some(l)) => {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+            }
+            (c, ..) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Images Promptly can show itself.
+fn is_image(p: &Path) -> bool {
+    p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        ["png", "jpg", "jpeg", "gif", "webp"].contains(&e.to_ascii_lowercase().as_str())
+    })
+}
+
+fn fmt_bytes(n: u64) -> String {
+    match n {
+        n if n >= 1 << 20 => format!("{:.1} MB", n as f64 / (1u64 << 20) as f64),
+        n if n >= 1 << 10 => format!("{} KB", n >> 10),
+        n => format!("{n} bytes"),
+    }
+}
+
+const REVEAL_LABEL: &str = if cfg!(target_os = "macos") {
+    "Show in Finder"
+} else {
+    "Open Folder"
+};
+const HELP_URL: &str = "https://github.com/martinykiriloff/promptly#readme";
+const ISSUES_URL: &str = "https://github.com/martinykiriloff/promptly/issues/new";
+/// Settings > Shortcuts (see `settings_window`).
+const SHORTCUTS_TAB: usize = 5;
+
 struct Palette {
     query: String,
     sel: usize,
@@ -309,8 +391,14 @@ pub struct App {
     terminal_font: String,
     /// Draw the terminal font's ligatures.
     ligatures: bool,
-    /// Color theme (theme::all() names).
+    /// The theme on screen (theme::all() names), picked from the two below.
     theme_name: String,
+    /// Follow macOS's Light/Dark mode, or keep one.
+    appearance: Appearance,
+    light_theme: String,
+    dark_theme: String,
+    /// What the window's own chrome (traffic lights) was last told.
+    window_appearance: Option<Appearance>,
     /// Shortcut overrides from Settings: action name -> spec ("" unbinds).
     key_overrides: std::collections::BTreeMap<String, String>,
     /// Settings > Shortcuts is waiting for keys for this action.
@@ -347,6 +435,8 @@ pub struct App {
     update: Arc<Mutex<UpdateState>>,
     recorder: Option<crate::record::Recorder>,
     paste_review: Option<(PaneId, String)>,
+    /// An image opened from the terminal (⌘-click), shown over the window.
+    preview: Option<ImagePreview>,
     restore: Option<SavedLayout>,
     index: Arc<Mutex<Option<SessionIndex>>>,
     _control: Option<Server>,
@@ -363,6 +453,12 @@ pub struct App {
     focus_terminal: bool,
     last_poll: Instant,
     shortcuts: Vec<(Action, KeyboardShortcut)>,
+    /// The macOS menu bar (None elsewhere, and in tests).
+    menu: Option<crate::menu::MenuBar>,
+    /// Menu picks waiting for this frame's `ui`.
+    menu_picked: Vec<crate::menu::Picked>,
+    /// Input to replay next frame (e.g. Paste from a right-click menu).
+    injected: Vec<egui::Event>,
     option_as_meta: bool,
     high_contrast: bool,
 }
@@ -374,7 +470,15 @@ impl App {
         let early = Prefs::load();
         crate::fonts::install(&ctx, &early.terminal_font);
         theme::load_custom();
-        theme::set(&early.theme);
+        {
+            let (a, light, dark) = appearance_from(&early);
+            let light_mode = match a {
+                Appearance::Light => true,
+                Appearance::Dark => false,
+                Appearance::Auto => ctx.system_theme() == Some(egui::Theme::Light),
+            };
+            theme::set(if light_mode { &light } else { &dark });
+        }
         theme::apply_chrome(&ctx, false);
         let _ = shell_integration::install();
         let (tx, rx) = mpsc::channel();
@@ -503,6 +607,10 @@ impl App {
             terminal_font: crate::fonts::BUILTIN.into(),
             ligatures: true,
             theme_name: theme::DEFAULT.into(),
+            appearance: Appearance::Auto,
+            light_theme: theme::DEFAULT_LIGHT.into(),
+            dark_theme: theme::DEFAULT.into(),
+            window_appearance: None,
             key_overrides: Default::default(),
             capturing: None,
             session_budget: None,
@@ -527,6 +635,7 @@ impl App {
             update: Arc::new(Mutex::new(UpdateState::Idle)),
             recorder: crate::record::Recorder::from_env(),
             paste_review: None,
+            preview: None,
             restore,
             index,
             _control: control,
@@ -540,6 +649,9 @@ impl App {
             focus_terminal: true,
             last_poll: Instant::now() - Duration::from_secs(60),
             shortcuts,
+            menu: None,
+            menu_picked: vec![],
+            injected: vec![],
             option_as_meta: false,
             high_contrast: false,
         };
@@ -556,6 +668,7 @@ impl App {
         app.terminal_font = prefs.terminal_font.clone();
         app.ligatures = prefs.ligatures;
         app.theme_name = theme::current().name.to_string();
+        (app.appearance, app.light_theme, app.dark_theme) = appearance_from(&prefs);
         app.key_overrides = prefs.keybindings.clone();
         app.session_budget = prefs.session_budget;
         app.crash_ask_off = prefs.crash_ask_off;
@@ -568,6 +681,7 @@ impl App {
             daily: app.daily_budget,
         };
         app.shortcuts = build_shortcuts(&app.cfg, &app.key_overrides);
+        app.menu = crate::menu::MenuBar::install(&app.ctx, &app.named_shortcuts());
         {
             let known = app.known_commands.clone();
             let shell = shell_integration::user_shell(app.cfg.shell.as_deref());
@@ -1355,6 +1469,7 @@ impl App {
             Action::ReloadConfig => {
                 let (cfg, err) = Config::load();
                 self.shortcuts = build_shortcuts(&cfg, &self.key_overrides);
+                self.sync_menu_shortcuts();
                 self.font_size = cfg.font_size;
                 self.cfg = cfg;
                 self.cfg_error = err;
@@ -1561,6 +1676,106 @@ impl App {
         });
         for a in fired {
             self.run(a);
+        }
+    }
+
+    /// Show the theme for the current appearance (macOS's Light or Dark mode
+    /// when Auto), and keep the window's title bar in the same mode.
+    fn follow_appearance(&mut self, ctx: &egui::Context) {
+        // A slot naming a removed theme goes back to its default.
+        if !theme::find(&self.light_theme).is_some_and(|t| t.light) {
+            self.light_theme = theme::DEFAULT_LIGHT.into();
+        }
+        if !theme::find(&self.dark_theme).is_some_and(|t| !t.light) {
+            self.dark_theme = theme::DEFAULT.into();
+        }
+        let light = match self.appearance {
+            Appearance::Light => true,
+            Appearance::Dark => false,
+            Appearance::Auto => ctx.system_theme() == Some(egui::Theme::Light),
+        };
+        let want = if light {
+            &self.light_theme
+        } else {
+            &self.dark_theme
+        };
+        if theme::current().name != want {
+            theme::set(want);
+            self.theme_name = want.clone();
+            theme::apply_chrome(ctx, self.high_contrast);
+        }
+        if self.window_appearance != Some(self.appearance) {
+            self.window_appearance = Some(self.appearance);
+            ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(match self.appearance {
+                Appearance::Auto => egui::SystemTheme::SystemDefault,
+                Appearance::Light => egui::SystemTheme::Light,
+                Appearance::Dark => egui::SystemTheme::Dark,
+            }));
+        }
+    }
+
+    /// Shortcuts by action name, for the menu bar.
+    fn named_shortcuts(&self) -> Vec<(&'static str, KeyboardShortcut)> {
+        self.shortcuts
+            .iter()
+            .filter_map(|(a, sc)| {
+                ACTIONS
+                    .iter()
+                    .find(|(x, ..)| x == a)
+                    .map(|(_, name, ..)| (*name, *sc))
+            })
+            .collect()
+    }
+
+    fn sync_menu_shortcuts(&self) {
+        if let Some(m) = &self.menu {
+            m.set_shortcuts(&self.named_shortcuts());
+        }
+    }
+
+    /// Run what was picked in the menu bar, and keep its items current:
+    /// Show/Hide titles, and disabled while a sheet is up or Settings is
+    /// recording a shortcut (so those keys reach the window).
+    fn menu_frame(&mut self, overlay_open: bool) {
+        for p in std::mem::take(&mut self.menu_picked) {
+            match p {
+                crate::menu::Picked::Action(name) => {
+                    if let Some((a, ..)) = ACTIONS.iter().find(|(_, n, ..)| *n == name) {
+                        self.run(*a);
+                    }
+                }
+                crate::menu::Picked::Command(id) => match id.as_str() {
+                    "help.docs" => open_external(HELP_URL),
+                    "help.issue" => open_external(ISSUES_URL),
+                    "help.shortcuts" => {
+                        self.settings_open = true;
+                        self.ctx.data_mut(|d| {
+                            d.insert_temp(egui::Id::new("settings-tab"), SHORTCUTS_TAB)
+                        });
+                    }
+                    _ => {}
+                },
+                // Replayed as input in `raw_input_hook`.
+                crate::menu::Picked::Edit(_) => {}
+            }
+        }
+        let show = |on: bool, what: &str| format!("{} {what}", if on { "Hide" } else { "Show" });
+        let labels = [
+            ("toggle_review", show(self.review_open, "Review Pane")),
+            ("toggle_composer", show(self.composer_open, "Composer")),
+            (
+                "toggle_thinking",
+                show(self.thinking_open, "Claude's Thinking"),
+            ),
+            ("toggle_grid", show(self.grid_mode, "All Sessions")),
+            ("usage", show(self.usage_mode, "Usage")),
+        ];
+        let capturing = self.capturing.is_some();
+        if let Some(m) = &mut self.menu {
+            for (name, label) in &labels {
+                m.set_label(name, label);
+            }
+            m.set_enabled(!overlay_open && !capturing, !capturing);
         }
     }
 
@@ -2255,12 +2470,10 @@ impl App {
             kit::mix(t::TEXT_3(), t::TEXT_1(), h),
         );
         let sc = self.sc(Action::SwitchAccount);
-        let resp = resp
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(match &sc {
-                Some(sc) => format!("Switch Claude account ({sc})"),
-                None => "Switch Claude account".into(),
-            });
+        let resp = resp.on_hover_text(match &sc {
+            Some(sc) => format!("Switch Claude account ({sc})"),
+            None => "Switch Claude account".into(),
+        });
         if resp.clicked() {
             // Pick up logins that happened since the last look.
             self.core.lock().refresh_accounts();
@@ -2333,11 +2546,7 @@ impl App {
                     );
                 }
                 let tip = format!("{}\nFolder: {}", a.label(), a.dir.display());
-                if resp
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text(tip)
-                    .clicked()
-                {
+                if resp.on_hover_text(tip).clicked() {
                     pick = Some(a.id.clone());
                     ui.close();
                 }
@@ -2479,30 +2688,77 @@ impl App {
         let mut focus = None;
         let mut close = None;
         let mut actions = vec![];
+        // A right-click menu command: select that session, then run it.
+        let mut on_session: Option<(PaneId, Action)> = None;
 
-        // Title-bar strip: room for the traffic lights, and draggable.
-        let top = if cfg!(target_os = "macos") { 34.0 } else { 6.0 };
+        // Title-bar strip: room for the traffic lights, draggable, with the
+        // "New" pull-down at its right edge (like Messages or Notes).
+        let top = if cfg!(target_os = "macos") {
+            38.0
+        } else {
+            34.0
+        };
         let (strip, _) =
             ui.allocate_exact_size(egui::vec2(ui.available_width(), top), egui::Sense::hover());
         window_drag_zone(ui, strip, "sidebar-drag");
+        let plus = egui::Rect::from_center_size(
+            egui::pos2(strip.max.x - 20.0, strip.center().y + 1.0),
+            egui::vec2(28.0, 28.0),
+        );
+        let new_sc = self.sc(Action::NewClaude);
+        let plus = ui
+            .scope_builder(egui::UiBuilder::new().max_rect(plus), |ui| {
+                kit::icon_button(
+                    ui,
+                    Icon::Plus,
+                    &match &new_sc {
+                        Some(sc) => format!("New Claude Session ({sc}) and more"),
+                        None => "New Claude Session and more".into(),
+                    },
+                    false,
+                )
+            })
+            .inner;
+        egui::Popup::menu(&plus).show(|ui| {
+            ui.set_min_width(250.0);
+            for (label, action) in [
+                ("New Claude Session", Action::NewClaude),
+                ("New Claude Session in Worktree", Action::NewClaudeWorktree),
+                ("New Shell", Action::NewShell),
+            ] {
+                if self.menu_button(ui, label, action) {
+                    actions.push(action);
+                }
+            }
+            ui.separator();
+            for (label, action) in [
+                ("Fan Out Tasks…", Action::FanOut),
+                ("Resume Session…", Action::History),
+            ] {
+                if self.menu_button(ui, label, action) {
+                    actions.push(action);
+                }
+            }
+        });
 
         self.account_switcher(ui);
-        ui.add_space(8.0);
+        ui.add_space(6.0);
 
-        let new_sc = self.sc(Action::NewClaude);
-        if kit::new_row(ui, "New Claude session", new_sc.as_deref()).clicked() {
-            actions.push(Action::NewClaude);
+        // Destinations other than a single session.
+        let needs_you = self.core.lock().attention.ranked().len();
+        let board = kit::sidebar_item(
+            ui,
+            Icon::Grid,
+            "All Sessions",
+            (needs_you > 0).then(|| (needs_you.to_string(), theme::AMBER())),
+            self.grid_mode,
+        );
+        if board.clicked() && !self.grid_mode {
+            actions.push(Action::ToggleGrid);
         }
-        ui.add_space(2.0);
-        for (icon, label, action) in [
-            (Icon::Terminal, "New shell", Action::NewShell),
-            (Icon::Fork, "Fan out tasks", Action::FanOut),
-            (Icon::Clock, "Resume a session", Action::History),
-        ] {
-            let sc = self.sc(action);
-            if kit::ghost_button(ui, icon, label, sc.as_deref()).clicked() {
-                actions.push(action);
-            }
+        let usage = kit::sidebar_item(ui, Icon::Chart, "Usage", None, self.usage_mode);
+        if usage.clicked() && !self.usage_mode {
+            actions.push(Action::Usage);
         }
         if let Some(a) = self.update_card(ui) {
             actions.push(a);
@@ -2512,7 +2768,7 @@ impl App {
         let ranked = c.attention.ranked();
         if !ranked.is_empty() {
             ui.add_space(8.0);
-            kit::section_header(ui, "Needs you", Some(ranked.len()), theme::AMBER());
+            kit::section_header(ui, "Needs You", Some(ranked.len()), theme::AMBER());
             for item in ranked {
                 let Some(m) = c.sessions.get(&item.session) else {
                     continue;
@@ -2548,7 +2804,9 @@ impl App {
 
         ui.add_space(8.0);
         kit::section_header(ui, "Sessions", Some(c.sessions.len()), theme::MUTED());
-        let footer_h = 44.0;
+        // macOS has Settings and the palette in the menu bar; elsewhere a
+        // footer holds them.
+        let footer_h = if cfg!(target_os = "macos") { 8.0 } else { 44.0 };
         let list_h = (ui.available_height() - footer_h).max(60.0);
         // Sessions in tab order, grouped under their account when there is
         // more than one account.
@@ -2686,28 +2944,49 @@ impl App {
                             focus = Some(*id);
                         }
                         let id = *id;
+                        let cwd = m.cwd.clone();
+                        let is_claude = m.is_claude();
                         resp.context_menu(|ui| {
+                            ui.set_min_width(220.0);
+                            if ui.button("Review Changes").clicked() {
+                                on_session = Some((id, Action::ReviewFull));
+                                ui.close();
+                            }
+                            if is_claude && ui.button("Export Conversation as Markdown").clicked() {
+                                on_session = Some((id, Action::Export));
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button(REVEAL_LABEL).clicked() {
+                                reveal_in_finder(&cwd);
+                                ui.close();
+                            }
+                            if ui.button("Copy Path").clicked() {
+                                ui.ctx().copy_text(cwd.to_string_lossy().into_owned());
+                                ui.close();
+                            }
+                            ui.separator();
                             if ui
                                 .button(if m.muted {
-                                    "Unmute notifications"
+                                    "Unmute Notifications"
                                 } else {
-                                    "Mute notifications"
+                                    "Mute Notifications"
                                 })
                                 .clicked()
                             {
                                 MUTE_TOGGLE.with(|t| t.set(Some(id)));
                                 ui.close();
                             }
-                            if ui.button("Raise priority").clicked() {
+                            if ui.button("Raise Priority").clicked() {
                                 PRIORITY.with(|t| t.set(Some((id, 1))));
                                 ui.close();
                             }
-                            if ui.button("Lower priority").clicked() {
+                            if ui.button("Lower Priority").clicked() {
                                 PRIORITY.with(|t| t.set(Some((id, -1))));
                                 ui.close();
                             }
                             ui.separator();
-                            if ui.button("Close session").clicked() {
+                            if ui.button("Close Session").clicked() {
                                 close = Some(id);
                                 ui.close();
                             }
@@ -2720,27 +2999,24 @@ impl App {
             self.switch_account(&id);
         }
 
-        // Footer: view toggles. (Live usage lives in the status bar.)
-        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                if kit::icon_button(ui, Icon::Chart, "Usage dashboard", self.usage_mode).clicked() {
-                    actions.push(Action::Usage);
-                }
-                if kit::icon_button(ui, Icon::Sliders, "Settings", self.settings_open).clicked() {
-                    actions.push(Action::Settings);
-                }
-                if kit::icon_button(ui, Icon::Grid, "All sessions", self.grid_mode).clicked() {
-                    actions.push(Action::ToggleGrid);
-                }
-                if kit::icon_button(ui, Icon::Search, "Command palette", self.palette.is_some())
-                    .clicked()
-                {
-                    actions.push(Action::Palette);
-                }
+        // Footer (no menu bar outside macOS): Settings and the palette.
+        if !cfg!(target_os = "macos") {
+            ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    if kit::icon_button(ui, Icon::Sliders, "Settings", self.settings_open).clicked()
+                    {
+                        actions.push(Action::Settings);
+                    }
+                    if kit::icon_button(ui, Icon::Search, "Command palette", self.palette.is_some())
+                        .clicked()
+                    {
+                        actions.push(Action::Palette);
+                    }
+                });
             });
-        });
+        }
 
         if let Some(id) = MUTE_TOGGLE.with(|t| t.take())
             && let Some(m) = self.core.lock().sessions.get_mut(&id)
@@ -2758,9 +3034,195 @@ impl App {
         if let Some(id) = close {
             self.close(id);
         }
+        if let Some((id, a)) = on_session {
+            self.open_session(id);
+            self.run(a);
+        }
         for a in actions {
             self.run(a);
         }
+    }
+
+    /// Open a link from the terminal: images in Promptly's own preview,
+    /// everything else in its default app.
+    fn open_link(&mut self, target: &str, cwd: Option<&Path>) {
+        match local_path(target, cwd) {
+            // Canonical, so the sheet shows a clean folder (no `..`).
+            Some(p) if is_image(&p) && p.is_file() => {
+                self.preview_image(p.canonicalize().unwrap_or(p))
+            }
+            Some(p) => open_external(&p.to_string_lossy()),
+            None => open_external(target),
+        }
+    }
+
+    /// Show an image over the window, decoded off the UI thread.
+    fn preview_image(&mut self, path: PathBuf) {
+        let decoded = Arc::new(Mutex::new(None));
+        let max_side = self.ctx.input(|i| i.max_texture_side);
+        let (slot, file, ctx) = (decoded.clone(), path.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let r = std::fs::read(&file)
+                .map_err(|e| e.to_string())
+                .and_then(|b| image::load_from_memory(&b).map_err(|e| e.to_string()))
+                .map(|img| {
+                    let size = [img.width() as usize, img.height() as usize];
+                    let img = if img.width().max(img.height()) as usize > max_side {
+                        img.thumbnail(max_side as u32, max_side as u32)
+                    } else {
+                        img
+                    };
+                    let rgba = img.to_rgba8();
+                    let shown = [rgba.width() as usize, rgba.height() as usize];
+                    (
+                        egui::ColorImage::from_rgba_unmultiplied(shown, rgba.as_raw()),
+                        size,
+                    )
+                });
+            *slot.lock() = Some(r);
+            ctx.request_repaint();
+        });
+        let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        self.preview = Some(ImagePreview {
+            path,
+            bytes,
+            decoded,
+            texture: None,
+            size: None,
+            error: None,
+        });
+    }
+
+    /// The image preview sheet: like Quick Look, Space or Esc closes it.
+    fn image_preview_ui(&mut self, ctx: &egui::Context) {
+        use theme::tokens as t;
+        let Some(pv) = self.preview.as_mut() else {
+            return;
+        };
+        if pv.texture.is_none()
+            && pv.error.is_none()
+            && let Some(r) = pv.decoded.lock().take()
+        {
+            match r {
+                Ok((img, size)) => {
+                    pv.size = Some(size);
+                    pv.texture =
+                        Some(ctx.load_texture("image-preview", img, egui::TextureOptions::LINEAR));
+                }
+                Err(e) => pv.error = Some(e),
+            }
+        }
+        let screen = ctx.content_rect();
+        let max = egui::vec2(screen.width() * 0.8, screen.height() * 0.7);
+        // Actual size (one image pixel per screen pixel) when it fits.
+        let shown = pv.texture.as_ref().map(|tex| {
+            let natural = tex.size_vec2() / ctx.pixels_per_point();
+            let natural = match pv.size {
+                // Downscaled to fit the GPU: size it as the original.
+                Some([w, _]) if w as f32 > tex.size_vec2().x => {
+                    natural * (w as f32 / tex.size_vec2().x)
+                }
+                _ => natural,
+            };
+            natural * (max.x / natural.x).min(max.y / natural.y).min(1.0)
+        });
+        let name = pv
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut detail = vec![];
+        if let Some([w, h]) = pv.size {
+            detail.push(format!("{w} × {h}"));
+        }
+        detail.push(fmt_bytes(pv.bytes));
+        if let Some(dir) = pv.path.parent() {
+            detail.push(short_path(&dir.to_string_lossy()));
+        }
+        let (mut close, mut open, mut reveal) = (false, false, false);
+        let modal = egui::Modal::new(egui::Id::new("image-preview"))
+            .frame(kit::floating_frame())
+            .show(ctx, |ui| {
+                ui.set_width(shown.map_or(420.0, |s| s.x.max(420.0)));
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(&name).size(15.0).strong().color(t::TEXT()));
+                        ui.label(
+                            RichText::new(detail.join(" · "))
+                                .size(11.5)
+                                .color(t::TEXT_3()),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                        if kit::icon_button(ui, Icon::Close, "Close (Esc)", false).clicked() {
+                            close = true;
+                        }
+                    });
+                });
+                ui.add_space(10.0);
+                match (&pv.texture, &pv.error, shown) {
+                    (Some(tex), _, Some(size)) => {
+                        ui.vertical_centered(|ui| {
+                            ui.add(
+                                egui::Image::new(egui::load::SizedTexture::from_handle(tex))
+                                    .fit_to_exact_size(size)
+                                    .corner_radius(egui::CornerRadius::same(6)),
+                            );
+                        });
+                    }
+                    (_, Some(e), _) => {
+                        ui.label(
+                            RichText::new(format!("Couldn't open this image: {e}"))
+                                .color(t::TEXT_2()),
+                        );
+                    }
+                    _ => {
+                        ui.allocate_ui(egui::vec2(ui.available_width(), 240.0), |ui| {
+                            ui.centered_and_justified(|ui| ui.spinner());
+                        });
+                    }
+                }
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let open_label = if cfg!(target_os = "macos") {
+                            "Open in Preview"
+                        } else {
+                            "Open"
+                        };
+                        if kit::primary_button(ui, None, open_label, None, false).clicked() {
+                            open = true;
+                        }
+                        if kit::secondary_button(ui, None, REVEAL_LABEL).clicked() {
+                            reveal = true;
+                        }
+                    });
+                });
+            });
+        let path = pv.path.clone();
+        if open {
+            open_external(&path.to_string_lossy());
+        }
+        if reveal {
+            reveal_in_finder(&path);
+        }
+        if close || open || modal.should_close() || ctx.input(|i| i.key_pressed(Key::Space)) {
+            self.preview = None;
+            self.focus_terminal = true;
+        }
+    }
+
+    /// A menu item with its shortcut on the right, as macOS menus show them.
+    fn menu_button(&self, ui: &mut egui::Ui, label: &str, action: Action) -> bool {
+        let mut b = egui::Button::new(label);
+        if let Some(sc) = self.sc(action) {
+            b = b.shortcut_text(RichText::new(sc).color(theme::tokens::TEXT_3()));
+        }
+        let clicked = ui.add(b).clicked();
+        if clicked {
+            ui.close();
+        }
+        clicked
     }
 
     fn save_prefs(&self) {
@@ -2777,6 +3239,9 @@ impl App {
             terminal_font: self.terminal_font.clone(),
             ligatures: self.ligatures,
             theme: self.theme_name.clone(),
+            appearance: Some(self.appearance),
+            light_theme: self.light_theme.clone(),
+            dark_theme: self.dark_theme.clone(),
             keybindings: self.key_overrides.clone(),
             session_budget: self.session_budget,
             daily_budget: self.daily_budget,
@@ -3120,6 +3585,7 @@ impl App {
                     m.branch.clone(),
                     m.context_percent(),
                     m.status.cost_usd,
+                    m.status.model.clone().or_else(|| m.stats.model.clone()),
                 )
             });
             (
@@ -3157,7 +3623,6 @@ impl App {
                 })
                 .response
                 .interact(egui::Sense::click())
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text("Claude account in use (⌘⇧A to switch)");
             if r.clicked() && multi {
                 open_accounts = true;
@@ -3171,7 +3636,7 @@ impl App {
                 );
                 ui.add_space(10.0);
             };
-            if let Some((true, st, _, _, _, _)) = &session {
+            if let Some((true, st, _, _, _, _, _)) = &session {
                 sep(ui);
                 {
                     let (d, _) =
@@ -3280,7 +3745,13 @@ impl App {
                                         .color(t::TEXT_2()),
                                 );
                             }
-                            if let Some((true, _, _, _, ctx, cost)) = &session {
+                            if let Some((true, _, _, _, ctx, cost, model)) = &session {
+                                if let Some(m) = model {
+                                    ui.add_space(16.0);
+                                    ui.label(
+                                        RichText::new(m).font(font.clone()).color(t::TEXT_2()),
+                                    );
+                                }
                                 if let Some(c) = cost {
                                     ui.add_space(16.0);
                                     ui.label(
@@ -3331,7 +3802,6 @@ impl App {
                     })
                     .response
                     .interact(egui::Sense::click())
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .on_hover_text(
                         "Plan limits for the account in use. Click for the usage dashboard.",
                     );
@@ -3603,8 +4073,7 @@ impl App {
                                     charts::sparkline(ui, &r.series, (nowf - 3600.0, nowf), None, size, theme::state_color(r.state), |_, y| format!("${y:.2}"));
                                 })
                                 .response
-                                .interact(egui::Sense::click())
-                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                .interact(egui::Sense::click());
                             // State dot, painted over the "●" glyph position.
                             ui.painter().circle_filled(
                                 resp.rect.left_center() + egui::vec2(4.0, 0.0),
@@ -3645,71 +4114,65 @@ impl App {
                     .max_rect(full)
                     .layout(egui::Layout::right_to_left(egui::Align::Center)),
             );
-            (|ui: &mut egui::Ui| {
+            // Icons only; model, cost and context are in the status bar.
+            {
+                let ui = &mut rui;
                 ui.spacing_mut().item_spacing.x = 4.0;
-                if kit::icon_button(ui, Icon::PanelRight, "Review changes", self.review_open)
-                    .clicked()
+                let tip = |label: &str, a: Action| match self.sc(a) {
+                    Some(sc) => format!("{label} ({sc})"),
+                    None => label.to_string(),
+                };
+                if kit::icon_button(
+                    ui,
+                    Icon::PanelRight,
+                    &tip(
+                        if self.review_open {
+                            "Hide Review Pane"
+                        } else {
+                            "Review Changes"
+                        },
+                        Action::ToggleReview,
+                    ),
+                    self.review_open,
+                )
+                .clicked()
                 {
                     actions.push(Action::ToggleReview);
                 }
-                if kit::icon_button(ui, Icon::Compose, "Composer", self.composer_open).clicked() {
+                if kit::icon_button(
+                    ui,
+                    Icon::Message,
+                    &tip(
+                        if self.composer_open {
+                            "Hide Composer"
+                        } else {
+                            "Show Composer"
+                        },
+                        Action::ToggleComposer,
+                    ),
+                    self.composer_open,
+                )
+                .clicked()
+                {
                     actions.push(Action::ToggleComposer);
                 }
-                if kit::icon_button(ui, Icon::Search, "Find in scrollback", false).clicked() {
+                if kit::icon_button(ui, Icon::Search, &tip("Find", Action::Search), false).clicked()
+                {
                     actions.push(Action::Search);
                 }
                 if self.show_thinking
                     && m.is_claude()
-                    && kit::icon_button(ui, Icon::Thought, "Claude's thinking", self.thinking_open)
-                        .clicked()
+                    && kit::icon_button(
+                        ui,
+                        Icon::Thought,
+                        &tip("Claude's Thinking", Action::ToggleThinking),
+                        self.thinking_open,
+                    )
+                    .clicked()
                 {
                     actions.push(Action::ToggleThinking);
                 }
-                if !m.is_claude() {
-                    return;
-                }
-                ui.add_space(10.0);
-                ui.spacing_mut().item_spacing.x = 12.0;
-                let muted = theme::tokens::TEXT_3();
-                if let Some(model) = m.status.model.clone().or_else(|| m.stats.model.clone()) {
-                    ui.label(RichText::new(model).size(12.0).color(muted));
-                }
-                match m.status.cost_usd {
-                    Some(c) => ui.label(
-                        RichText::new(format!("${c:.2}"))
-                            .size(12.5)
-                            .color(theme::tokens::TEXT_2()),
-                    ),
-                    None => ui.label(RichText::new("$ —").size(12.5).color(muted)),
-                }
-                .on_hover_text("Session cost reported by Claude Code");
-                let pct = m.context_percent();
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let label = pct
-                        .map(|p| format!("{p:.0}%"))
-                        .unwrap_or_else(|| "—".into());
-                    ui.label(
-                        RichText::new(label)
-                            .size(12.5)
-                            .color(theme::tokens::TEXT_2()),
-                    );
-                    let col = match pct {
-                        Some(p) if p > 85.0 => theme::RED(),
-                        Some(p) if p > 65.0 => theme::AMBER(),
-                        _ => theme::tokens::TEXT_2(),
-                    };
-                    kit::meter(ui, pct.unwrap_or(0.0) / 100.0, col, 44.0);
-                })
-                .response
-                .on_hover_text("Context window used");
-                let elapsed = m
-                    .tracker
-                    .turn_elapsed()
-                    .unwrap_or_else(|| m.started.elapsed());
-                ui.label(RichText::new(fmt_dur(elapsed)).size(12.5).color(muted))
-                    .on_hover_text("Current or last turn");
-            })(&mut rui);
+            }
             let right_w = rui.min_rect().width();
             let left_rect = full.with_max_x((full.max.x - right_w - 16.0).max(full.min.x));
             let mut hui = ui.new_child(
@@ -3722,7 +4185,14 @@ impl App {
             ui.spacing_mut().item_spacing.x = 10.0;
             let st = m.state();
             if m.is_claude() {
-                kit::state_pill(ui, kit::state_label(st), theme::state_color(st));
+                let label = match m.tracker.turn_elapsed() {
+                    Some(t) if st == SessionState::Working => {
+                        format!("{} · {}", kit::state_label(st), fmt_dur(t))
+                    }
+                    _ => kit::state_label(st).to_string(),
+                };
+                kit::state_pill(ui, &label, theme::state_color(st))
+                    .on_hover_text("Time in this turn");
             } else {
                 let (label, col) = match (m.command_running, m.last_exit) {
                     (true, _) => ("Running".to_string(), theme::BLUE()),
@@ -3736,8 +4206,13 @@ impl App {
             } else {
                 theme::tokens::TEXT_2()
             };
-            ui.label(RichText::new(m.display_name()).size(13.0).color(title_col))
-                .on_hover_text(m.cwd.to_string_lossy());
+            ui.label(
+                RichText::new(m.display_name())
+                    .size(13.0)
+                    .strong()
+                    .color(title_col),
+            )
+            .on_hover_text(m.cwd.to_string_lossy());
             if let Some(tag) = c.account_tag(&m.account) {
                 let label = c.account(&m.account).map(|a| a.label()).unwrap_or_default();
                 kit::dot_label(
@@ -3916,7 +4391,8 @@ impl App {
             self.ctx.copy_text(t);
         }
         if let Some(url) = out.open_url {
-            open_external(&url);
+            let cwd = self.core.lock().sessions.get(&id).map(|m| m.cwd.clone());
+            self.open_link(&url, cwd.as_deref());
         }
         if let Some(p) = out.paste_for_review {
             self.paste_review = Some((id, p));
@@ -3932,6 +4408,21 @@ impl App {
                 .get_mut(&id)
                 .and_then(|m| m.tracker.acknowledge());
             c.apply(id, tr);
+        }
+        if let Some(cmd) = out.menu {
+            self.active = Some(id);
+            match cmd {
+                term_view::TermMenu::Paste => {
+                    // Through the normal paste path (bracketed, risk check).
+                    self.focus_terminal = true;
+                    self.injected
+                        .extend(crate::menu::edit_events(crate::menu::Edit::Paste));
+                    self.ctx.request_repaint();
+                }
+                term_view::TermMenu::Find => self.run(Action::Search),
+                term_view::TermMenu::SplitRight => self.run(Action::SplitRight),
+                term_view::TermMenu::SplitDown => self.run(Action::SplitDown),
+            }
         }
     }
 
@@ -4351,9 +4842,7 @@ impl App {
                 })
             },
         );
-        let resp = inner
-            .response
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let resp = inner.response;
         if resp.double_clicked() {
             *open = Some(c.id);
         } else if resp.clicked() {
@@ -4444,7 +4933,6 @@ impl App {
                         Some(c.st),
                         self.board_pick == Some(c.id),
                     );
-                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                     if resp.double_clicked() {
                         *open = Some(c.id);
                     } else if resp.clicked() {
@@ -4688,10 +5176,7 @@ impl App {
                             );
                             y += 14.0;
                         }
-                        if resp
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
+                        if resp.clicked() {
                             focus = Some(*id);
                         }
                     }
@@ -5048,6 +5533,8 @@ impl App {
             }
         }
 
+        self.image_preview_ui(ctx);
+
         // Paste preview
         if let Some((id, text)) = self.paste_review.clone() {
             let mut decision = None;
@@ -5255,7 +5742,11 @@ impl App {
             (
                 self.terminal_font.clone(),
                 self.ligatures,
-                self.theme_name.clone(),
+                (
+                    self.appearance,
+                    self.light_theme.clone(),
+                    self.dark_theme.clone(),
+                ),
             ),
             (
                 self.session_budget.map(f64::to_bits),
@@ -5362,7 +5853,11 @@ impl App {
                 (
                     self.terminal_font.clone(),
                     self.ligatures,
-                    self.theme_name.clone(),
+                    (
+                        self.appearance,
+                        self.light_theme.clone(),
+                        self.dark_theme.clone(),
+                    ),
                 ),
                 (
                     self.session_budget.map(f64::to_bits),
@@ -5567,6 +6062,7 @@ impl App {
                 if let Some(spec) = result {
                     self.key_overrides.insert(name.to_string(), spec);
                     self.shortcuts = build_shortcuts(&self.cfg, &self.key_overrides);
+                    self.sync_menu_shortcuts();
                     self.save_prefs();
                 }
                 self.capturing = None;
@@ -5623,6 +6119,7 @@ impl App {
         if let Some(n) = reset {
             self.key_overrides.remove(n);
             self.shortcuts = build_shortcuts(&self.cfg, &self.key_overrides);
+            self.sync_menu_shortcuts();
             self.save_prefs();
         }
     }
@@ -5762,74 +6259,113 @@ impl App {
             }
             1 => self.accounts_section(ui, actions),
             2 => {
-                // Theme cards, three per row.
-                let mut picked = None;
-                let mut removed: Option<String> = None;
-                kit::settings_group(ui, Some("Theme"), |ui| {
-                    ui.add_space(12.0);
-                    let themes = theme::all();
-                    let cols = 3;
-                    let gap = 10.0;
-                    let w =
-                        ((ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32).floor();
-                    for row in themes.chunks(cols) {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = gap;
-                            for p in row {
-                                let card = theme_card(ui, p, w, p.name == self.theme_name);
-                                if card.clicked() {
-                                    picked = Some(p.name.to_string());
-                                }
-                                if p.custom {
-                                    card.context_menu(|ui| {
-                                        if ui.button("Remove theme").clicked() {
-                                            removed = Some(p.name.to_string());
-                                            ui.close();
-                                        }
-                                    });
-                                }
-                            }
-                        });
-                        ui.add_space(gap);
-                    }
-                    ui.horizontal(|ui| {
-                        if kit::secondary_button(ui, Some(Icon::Plus), "Import VS Code theme…")
-                            .on_hover_text("A color theme .json from a VS Code / Cursor extension")
-                            .clicked()
-                            && let Some(f) = rfd::FileDialog::new()
-                                .add_filter("VS Code theme", &["json", "jsonc"])
-                                .set_title("Import a VS Code theme")
-                                .pick_file()
-                        {
-                            match theme::import(&f) {
-                                Ok(name) => {
-                                    self.toast(format!("Imported {name}"));
-                                    picked = Some(name);
-                                }
-                                Err(e) => self.toast(format!("Couldn't import: {e}")),
-                            }
-                        }
-                        ui.label(
-                            RichText::new("Right-click an imported theme to remove it.")
-                                .size(11.5)
-                                .color(t::TEXT_3()),
-                        );
-                    });
-                    ui.add_space(10.0);
+                kit::settings_group(ui, None, |ui| {
+                    kit::setting_row(
+                        ui,
+                        true,
+                        "Appearance",
+                        "Auto follows your Mac's Light and Dark mode.",
+                        |ui| {
+                            crate::review::seg(
+                                ui,
+                                "appearance",
+                                &mut self.appearance,
+                                &[
+                                    (Appearance::Auto, "Auto"),
+                                    (Appearance::Light, "Light"),
+                                    (Appearance::Dark, "Dark"),
+                                ],
+                            )
+                        },
+                    );
                 });
+                // A theme for each mode in use, three cards per row.
+                let mut picked: Option<(bool, String)> = None;
+                let mut removed: Option<String> = None;
+                for light in [true, false] {
+                    let shown = match self.appearance {
+                        Appearance::Auto => true,
+                        Appearance::Light => light,
+                        Appearance::Dark => !light,
+                    };
+                    if !shown {
+                        continue;
+                    }
+                    let current = if light {
+                        self.light_theme.clone()
+                    } else {
+                        self.dark_theme.clone()
+                    };
+                    let title = if light { "Light theme" } else { "Dark theme" };
+                    kit::settings_group(ui, Some(title), |ui| {
+                        ui.add_space(12.0);
+                        let themes: Vec<_> = theme::all()
+                            .into_iter()
+                            .filter(|p| p.light == light)
+                            .collect();
+                        let cols = 3;
+                        let gap = 10.0;
+                        let w = ((ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32)
+                            .floor();
+                        for row in themes.chunks(cols) {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                for p in row {
+                                    let card = theme_card(ui, p, w, p.name == current);
+                                    if card.clicked() {
+                                        picked = Some((light, p.name.to_string()));
+                                    }
+                                    if p.custom {
+                                        card.context_menu(|ui| {
+                                            if ui.button("Remove Theme").clicked() {
+                                                removed = Some(p.name.to_string());
+                                                ui.close();
+                                            }
+                                        });
+                                    }
+                                }
+                            });
+                            ui.add_space(gap);
+                        }
+                    });
+                }
+                ui.horizontal(|ui| {
+                    if kit::secondary_button(ui, Some(Icon::Plus), "Import VS Code Theme…")
+                        .on_hover_text("A color theme .json from a VS Code / Cursor extension")
+                        .clicked()
+                        && let Some(f) = rfd::FileDialog::new()
+                            .add_filter("VS Code theme", &["json", "jsonc"])
+                            .set_title("Import a VS Code theme")
+                            .pick_file()
+                    {
+                        match theme::import(&f) {
+                            Ok(name) => {
+                                self.toast(format!("Imported {name}"));
+                                let light = theme::find(&name).is_some_and(|t| t.light);
+                                picked = Some((light, name));
+                            }
+                            Err(e) => self.toast(format!("Couldn't import: {e}")),
+                        }
+                    }
+                    ui.label(
+                        RichText::new("Right-click an imported theme to remove it.")
+                            .size(11.5)
+                            .color(t::TEXT_3()),
+                    );
+                });
+                ui.add_space(10.0);
+                // A removed theme's slot goes back to its default.
                 if let Some(name) = removed {
                     theme::remove(&name);
-                    if self.theme_name == name {
-                        picked = Some(theme::DEFAULT.to_string());
+                }
+                if let Some((light, name)) = picked {
+                    if light {
+                        self.light_theme = name;
+                    } else {
+                        self.dark_theme = name;
                     }
                 }
-                if let Some(name) = picked
-                    && name != self.theme_name
-                {
-                    theme::set(&name);
-                    self.theme_name = name;
-                    theme::apply_chrome(ui.ctx(), self.high_contrast);
-                }
+                self.follow_appearance(ui.ctx());
                 // Installed monospace fonts, scanned once in the background.
                 if self.mono_families.lock().is_none() {
                     *self.mono_families.lock() = Some(vec![]);
@@ -6287,6 +6823,17 @@ thread_local! {
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        raw.events.append(&mut self.injected);
+        let Some(m) = &self.menu else { return };
+        for p in m.take_picked() {
+            match p {
+                crate::menu::Picked::Edit(e) => raw.events.extend(crate::menu::edit_events(e)),
+                other => self.menu_picked.push(other),
+            }
+        }
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Runs even while the window is hidden: PTY, control and query events
         // keep flowing without a visible frame.
@@ -6349,13 +6896,16 @@ impl eframe::App for App {
         if let Some(r) = self.recorder.as_mut() {
             r.frame(&ctx);
         }
+        self.follow_appearance(&ctx);
         let overlay_open = self.palette.is_some()
             || self.history.is_some()
             || self.fanout.is_some()
-            || self.paste_review.is_some();
+            || self.paste_review.is_some()
+            || self.preview.is_some();
         if !overlay_open {
             self.handle_shortcuts(&ctx);
         }
+        self.menu_frame(overlay_open);
         // Files dropped anywhere on the window become composer attachments.
         let (dropped, hovering) = ctx.input(|i| {
             (
@@ -6878,6 +7428,13 @@ impl App {
     pub fn demo_theme(&mut self, name: &str) {
         theme::set(name);
         self.theme_name = name.to_string();
+        if theme::current().light {
+            self.appearance = Appearance::Light;
+            self.light_theme = name.to_string();
+        } else {
+            self.appearance = Appearance::Dark;
+            self.dark_theme = name.to_string();
+        }
         theme::apply_chrome(&self.ctx, false);
     }
 
@@ -6940,7 +7497,13 @@ impl App {
         })
     }
 
+    /// ⌘-click on a link in the terminal (screenshots).
+    pub fn demo_open_link(&mut self, target: &str) {
+        self.open_link(target, None);
+    }
+
     pub fn demo_close_overlays(&mut self) {
+        self.preview = None;
         self.settings_open = false;
         self.grid_mode = false;
         self.review_open = false;
@@ -7130,6 +7693,31 @@ pub fn shot_scenes() -> Vec<Scene> {
     ]
 }
 
+/// Light or dark: follow macOS, or keep one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Appearance {
+    #[default]
+    Auto,
+    Light,
+    Dark,
+}
+
+/// Appearance and the theme for each mode. Prefs from before the setting
+/// existed keep what the user chose: a theme they picked stays, in its own
+/// mode; the default theme becomes Auto.
+fn appearance_from(p: &Prefs) -> (Appearance, String, String) {
+    let (light, dark) = (theme::DEFAULT_LIGHT.to_string(), theme::DEFAULT.to_string());
+    match p.appearance {
+        Some(a) => (a, p.light_theme.clone(), p.dark_theme.clone()),
+        None if p.theme == theme::DEFAULT => (Appearance::Auto, light, dark),
+        None if theme::find(&p.theme).is_some_and(|t| t.light) => {
+            (Appearance::Light, p.theme.clone(), dark)
+        }
+        None => (Appearance::Dark, light, p.theme.clone()),
+    }
+}
+
 /// Interface preferences changed from Settings, remembered between launches.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -7146,6 +7734,10 @@ struct Prefs {
     terminal_font: String,
     ligatures: bool,
     theme: String,
+    /// None in prefs saved before there was an Appearance setting.
+    appearance: Option<Appearance>,
+    light_theme: String,
+    dark_theme: String,
     keybindings: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     session_budget: Option<f64>,
@@ -7169,6 +7761,9 @@ impl Default for Prefs {
             terminal_font: crate::fonts::BUILTIN.into(),
             ligatures: true,
             theme: theme::DEFAULT.into(),
+            appearance: None,
+            light_theme: theme::DEFAULT_LIGHT.into(),
+            dark_theme: theme::DEFAULT.into(),
             keybindings: Default::default(),
             session_budget: None,
             daily_budget: None,
@@ -7311,8 +7906,7 @@ fn theme_card(ui: &mut egui::Ui, p: &theme::Palette, w: f32, selected: bool) -> 
         )
     };
     painter.rect_stroke(rect, r, stroke, egui::StrokeKind::Inside);
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(p.name)
+    resp.on_hover_text(p.name)
 }
 
 /// Approve / deny buttons for Claude's permission prompt: exactly Claude's
@@ -7576,7 +8170,7 @@ fn list_item(
             t::TEXT_3(),
         );
     }
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    resp
 }
 
 fn footer_hints(ui: &mut egui::Ui, hints: &[(&str, &str)]) {
@@ -7839,5 +8433,66 @@ mod tests {
                 .logical_key,
             Key::Comma
         );
+    }
+
+    #[test]
+    fn menu_bar_names_real_actions() {
+        use crate::menu::{Entry, LAYOUT};
+        for (menu, entries) in LAYOUT {
+            for e in *entries {
+                if let Entry::Action(name, _) = e {
+                    assert!(
+                        ACTIONS.iter().any(|(_, n, ..)| n == name),
+                        "{menu} menu: no action named {name}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn appearance_migrates_old_prefs() {
+        let old = |theme: &str| Prefs {
+            theme: theme.into(),
+            ..Default::default()
+        };
+        // The default theme now follows the system.
+        assert_eq!(appearance_from(&old("Promptly")).0, Appearance::Auto);
+        // A theme someone picked stays, in its own mode.
+        let (a, light, _) = appearance_from(&old("GitHub Light"));
+        assert_eq!((a, light.as_str()), (Appearance::Light, "GitHub Light"));
+        let (a, _, dark) = appearance_from(&old("Dracula"));
+        assert_eq!((a, dark.as_str()), (Appearance::Dark, "Dracula"));
+        // Saved with the setting: used as is.
+        let p = Prefs {
+            appearance: Some(Appearance::Dark),
+            ..Default::default()
+        };
+        assert_eq!(appearance_from(&p).0, Appearance::Dark);
+    }
+
+    #[test]
+    fn links_resolve_to_local_files() {
+        let cwd = Path::new("/work/repo");
+        assert_eq!(
+            local_path("/tmp/a.png", Some(cwd)),
+            Some(PathBuf::from("/tmp/a.png"))
+        );
+        assert_eq!(
+            local_path("./shots/a.png", Some(cwd)),
+            Some(PathBuf::from("/work/repo/./shots/a.png"))
+        );
+        assert_eq!(
+            local_path("file:///Users/me/My%20Shot.png", None),
+            Some(PathBuf::from("/Users/me/My Shot.png"))
+        );
+        assert_eq!(
+            local_path("file://my-mac.local/tmp/x.png", None),
+            Some(PathBuf::from("/tmp/x.png"))
+        );
+        assert_eq!(local_path("https://example.com/a.png", Some(cwd)), None);
+        assert_eq!(local_path("./a.png", None), None);
+        assert!(is_image(Path::new("/x/Shot.PNG")));
+        assert!(!is_image(Path::new("/x/notes.md")));
     }
 }

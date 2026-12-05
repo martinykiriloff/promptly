@@ -21,7 +21,6 @@ pub enum Icon {
     Grid,
     Sliders,
     PanelRight,
-    Compose,
     Branch,
     Close,
     Fork,
@@ -48,19 +47,20 @@ pub enum Icon {
     PullRequest,
     Upload,
     Users,
+    Message,
 }
 
 impl Icon {
     /// Lucide code point (lucide-static 0.544.0).
     pub fn glyph(self) -> char {
         let code = match self {
+            Icon::Message => 0xe579, // message-square-text
             Icon::Sparkle => 0xe416,
             Icon::Terminal => 0xe181,
             Icon::Clock => 0xe1f5, // history
             Icon::Grid => 0xe0ff,
             Icon::Sliders => 0xe29a,
             Icon::PanelRight => 0xe435,
-            Icon::Compose => 0xe172,
             Icon::Branch => 0xe0e2,
             Icon::Close => 0xe1b2,
             Icon::Fork => 0xe28d,
@@ -144,8 +144,7 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, tooltip: &str, active: bool) -> Resp
         mix(t::TEXT_2(), t::TEXT(), h)
     };
     paint_icon(ui, rect.shrink(7.0), icon, fg);
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(tooltip)
+    resp.on_hover_text(tooltip)
 }
 
 /// Filled accent button. `full_width` stretches to the available width.
@@ -221,7 +220,7 @@ pub fn primary_button(
             crate::theme::on_accent().gamma_multiply(0.6),
         );
     }
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    resp
 }
 
 /// Quiet bordered button for secondary actions.
@@ -258,7 +257,7 @@ pub fn secondary_button(ui: &mut Ui, icon: Option<Icon>, label: &str) -> Respons
         font,
         fg,
     );
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    resp
 }
 
 /// Quiet sidebar action row: icon + label; the shortcut fades in on hover.
@@ -271,11 +270,6 @@ pub fn ghost_button(ui: &mut Ui, icon: Icon, label: &str, shortcut: Option<&str>
         mix(t::TEXT_2(), t::TEXT_1(), 0.0),
         false,
     )
-}
-
-/// The primary "new" row: same shape as the others, accent icon.
-pub fn new_row(ui: &mut Ui, label: &str, shortcut: Option<&str>) -> Response {
-    nav_row(ui, Icon::Plus, label, shortcut, t::ACCENT_HOVER(), true)
 }
 
 fn nav_row(
@@ -327,29 +321,70 @@ fn nav_row(
             t::TEXT_3().gamma_multiply(h),
         );
     }
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    resp
 }
 
-/// Small uppercase section label with an optional count.
+/// Sidebar section heading, as macOS draws them: title case, small,
+/// secondary color, with an optional count.
 pub fn section_header(ui: &mut Ui, title: &str, count: Option<usize>, badge_color: Color32) {
-    ui.add_space(14.0);
+    ui.add_space(12.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         ui.add_space(10.0);
-        ui.label(
-            egui::RichText::new(title.to_uppercase())
-                .size(10.5)
-                .color(t::TEXT_3()),
-        );
+        ui.label(egui::RichText::new(title).size(11.5).color(t::TEXT_3()));
         if let Some(n) = count.filter(|n| *n > 0) {
             ui.label(
                 egui::RichText::new(n.to_string())
-                    .size(10.5)
+                    .size(11.5)
                     .color(badge_color),
             );
         }
     });
     ui.add_space(4.0);
+}
+
+/// One-line sidebar destination ("All Sessions", "Usage"). Like Finder's
+/// sidebar: no hover highlight; the selected item is filled and its icon
+/// takes the accent color. `badge` is a count on the right.
+pub fn sidebar_item(
+    ui: &mut Ui,
+    icon: Icon,
+    label: &str,
+    badge: Option<(String, Color32)>,
+    active: bool,
+) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
+    if active {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(6), t::ACTIVE());
+    }
+    paint_icon(
+        ui,
+        Rect::from_center_size(pos2(rect.min.x + 17.0, rect.center().y), vec2(15.0, 15.0)),
+        icon,
+        if active {
+            t::ACCENT_HOVER()
+        } else {
+            t::TEXT_2()
+        },
+    );
+    ui.painter().text(
+        pos2(rect.min.x + 34.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(13.0),
+        if active { t::TEXT() } else { t::TEXT_1() },
+    );
+    if let Some((text, color)) = badge {
+        ui.painter().text(
+            pos2(rect.max.x - 10.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            text,
+            FontId::proportional(12.0),
+            color,
+        );
+    }
+    resp
 }
 
 /// Tinted rounded label, e.g. a state or a count.
@@ -444,7 +479,7 @@ pub fn toggle_switch(ui: &mut Ui, on: &mut bool) -> Response {
     let value = *on;
     let enabled = ui.is_enabled();
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, value, ""));
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    resp
 }
 
 /// A rounded group of settings rows (System Settings style).
@@ -545,7 +580,7 @@ pub fn nav_item(ui: &mut Ui, icon: Icon, label: &str, active: bool) -> Response 
         FontId::proportional(13.0),
         fg,
     );
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    resp
 }
 
 /// Compact − value + stepper.
@@ -587,10 +622,7 @@ pub fn stepper(
             FontId::proportional(15.0),
             mix(t::TEXT_2(), t::TEXT(), h),
         );
-        if resp
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .clicked()
-        {
+        if resp.clicked() {
             *value = (*value + delta).clamp(*range.start(), *range.end());
             changed = true;
         }
@@ -669,11 +701,7 @@ pub fn account_header(
             t::TEXT_2().gamma_multiply(h),
         );
     }
-    if in_use {
-        resp
-    } else {
-        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-    }
+    resp
 }
 
 /// Round initial avatar.
@@ -710,12 +738,7 @@ pub fn send_button(ui: &mut Ui, enabled: bool) -> Response {
         t::TEXT_3()
     };
     paint_icon(ui, rect.shrink(7.5), Icon::Send, fg);
-    let resp = resp.on_hover_text("Send (Enter)");
-    if enabled {
-        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-    } else {
-        resp
-    }
+    resp.on_hover_text("Send (Enter)")
 }
 
 pub struct RowSpec<'a> {
@@ -732,14 +755,11 @@ pub struct RowSpec<'a> {
 /// Two-line list row; the whole rect is the click target.
 pub fn row(ui: &mut Ui, spec: RowSpec<'_>) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
-    let h = hover_t(ui, &resp);
     let painter = ui.painter_at(rect);
-    let bg = if spec.active {
-        t::ACTIVE()
-    } else {
-        mix(Color32::TRANSPARENT, t::HOVER(), h)
-    };
-    painter.rect_filled(rect, CornerRadius::same(6), bg);
+    // Like a macOS sidebar: only the selected row is filled.
+    if spec.active {
+        painter.rect_filled(rect, CornerRadius::same(6), t::ACTIVE());
+    }
     if let Some(a) = spec.accent {
         painter.rect_filled(
             Rect::from_min_size(
@@ -758,9 +778,9 @@ pub fn row(ui: &mut Ui, spec: RowSpec<'_>) -> Response {
             Rect::from_center_size(icon_c, vec2(14.0, 14.0)),
             i,
             if spec.active {
-                t::TEXT_1()
+                t::ACCENT_HOVER()
             } else {
-                mix(t::TEXT_3(), t::TEXT_2(), h)
+                t::TEXT_3()
             },
         ),
         None => {
@@ -774,7 +794,7 @@ pub fn row(ui: &mut Ui, spec: RowSpec<'_>) -> Response {
         .unwrap_or(0.0);
     let max_w = (rect.max.x - text_x - 10.0 - trailing_w).max(20.0);
     let title_col = if spec.active { t::TEXT() } else { t::TEXT_1() };
-    let title = elide(ui, spec.title, FontId::proportional(12.5), title_col, max_w);
+    let title = elide(ui, spec.title, FontId::proportional(13.0), title_col, max_w);
     painter.galley(pos2(text_x, rect.min.y + 5.0), title, title_col);
     // Status dot leads the subtitle ("● Waiting for you · ~/app").
     let sub_x = if spec.icon.is_some() {
@@ -800,7 +820,7 @@ pub fn row(ui: &mut Ui, spec: RowSpec<'_>) -> Response {
             t::TEXT_3(),
         );
     }
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    resp
 }
 
 /// Single-line galley truncated with an ellipsis.

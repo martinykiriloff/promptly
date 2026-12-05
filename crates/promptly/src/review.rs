@@ -695,7 +695,6 @@ impl ReviewState {
                     diff_stat(ui, pos2(r.max.x - 8.0, r.min.y + 33.0), c.added, c.removed);
                     if resp
                         .on_hover_text(format!("{}\n{} · {}", c.subject, c.short, c.when))
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .clicked()
                     {
                         pick = Some(c.sha.clone());
@@ -838,11 +837,7 @@ impl ReviewState {
                     } else {
                         diff_stat(ui, pos2(r.max.x - 6.0, r.center().y), f.added, f.removed);
                     }
-                    if resp
-                        .on_hover_text(&f.path)
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked()
-                    {
+                    if resp.on_hover_text(&f.path).clicked() {
                         self.selected = Some(fi);
                         self.scroll_to = Some(fi);
                         self.collapsed.remove(&f.path);
@@ -1064,10 +1059,7 @@ impl ReviewState {
                         FontId::proportional(12.5),
                         theme::BLUE(),
                     );
-                    if resp
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked()
-                    {
+                    if resp.clicked() {
                         return Some(RowClick::ShowLarge(fi));
                     }
                 }
@@ -1106,14 +1098,12 @@ impl ReviewState {
                         FontId::proportional(11.5),
                         t::TEXT_1(),
                     );
-                    if b.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    if b.clicked() {
                         return Some(RowClick::RevertHunk(fi, li));
                     }
                 }
                 if l.kind != LineKind::Hunk && l.kind != LineKind::Meta {
-                    let resp = resp
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text("Click to comment on this line");
+                    let resp = resp.on_hover_text("Click to comment on this line");
                     if resp.clicked() {
                         return Some(RowClick::Comment(fi, li));
                     }
@@ -1177,10 +1167,7 @@ impl ReviewState {
                         t::TEXT_3()
                     },
                 );
-                if resp
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-                {
+                if resp.clicked() {
                     return Some(RowClick::DeleteComment(ci));
                 }
                 None
@@ -1308,10 +1295,7 @@ impl ReviewState {
                 c,
             );
         }
-        if fold
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .clicked()
-        {
+        if fold.clicked() {
             click = Some(RowClick::ToggleFold(fi));
         }
 
@@ -1358,11 +1342,7 @@ impl ReviewState {
             FontId::proportional(12.0),
             if viewed { t::TEXT_1() } else { t::TEXT_2() },
         );
-        if vresp
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text("Mark as viewed and fold")
-            .clicked()
-        {
+        if vresp.on_hover_text("Mark as viewed and fold").clicked() {
             click = Some(RowClick::ToggleViewed(fi));
         }
 
@@ -1388,7 +1368,6 @@ impl ReviewState {
                 } else {
                     "Discard these changes"
                 })
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .clicked()
             {
                 click = Some(RowClick::Revert(fi));
@@ -1411,11 +1390,7 @@ impl ReviewState {
             kit::mix(t::TEXT_2(), t::TEXT(), oh),
         );
         let oresp = oresp.on_hover_text("Open in editor");
-        if f.status != FileStatus::Deleted
-            && oresp
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .clicked()
-        {
+        if f.status != FileStatus::Deleted && oresp.clicked() {
             let line = f.lines.iter().find_map(|l| {
                 if l.kind == LineKind::Added {
                     l.new_no
@@ -1852,10 +1827,7 @@ pub(crate) fn seg<T: PartialEq + Copy>(
             font.clone(),
             col,
         );
-        if resp
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .clicked()
-        {
+        if resp.clicked() {
             *value = *opt;
         }
         x += w;

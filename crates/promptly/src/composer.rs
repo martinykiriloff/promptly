@@ -963,10 +963,7 @@ impl Composer {
                             );
                         }
                     }
-                    if resp
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked()
-                    {
+                    if resp.clicked() {
                         picked = Some(i);
                     }
                 }
@@ -1069,7 +1066,6 @@ fn attachment_chip(ui: &mut egui::Ui, a: &Attachment) -> egui::Response {
         _ => "Click to remove",
     };
     resp.on_hover_text(format!("{}\n{hover}", a.path.display()))
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Shows what Enter does in a shell pane; click to switch.
@@ -1105,7 +1101,6 @@ fn intent_chip(ui: &mut egui::Ui, intent: Intent) -> egui::Response {
         col,
     );
     resp.on_hover_text("Click to switch. Start with # to always ask Claude.")
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Pastes this long become a placeholder (Claude Code's behaviour).
@@ -1175,7 +1170,6 @@ fn picker(ui: &mut egui::Ui, label: &str, tip: &str) -> egui::Response {
         col,
     );
     resp.on_hover_text(tip)
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Menu row: a name and a quiet description.
@@ -1201,8 +1195,7 @@ fn option_item(ui: &mut egui::Ui, name: &str, note: &str) -> bool {
         FontId::proportional(11.5),
         t::TEXT_3(),
     );
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-        .clicked()
+    resp.clicked()
 }
 
 /// Popup menu row with a leading icon.
@@ -1227,8 +1220,7 @@ fn menu_item(ui: &mut egui::Ui, icon: Icon, label: &str) -> bool {
         FontId::proportional(13.0),
         t::TEXT(),
     );
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-        .clicked()
+    resp.clicked()
 }
 
 fn human_size(b: u64) -> String {

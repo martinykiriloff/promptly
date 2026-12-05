@@ -501,6 +501,15 @@ fn themes_and_commits() {
     h.state_mut().demo_settings_tab(2);
     shot(&mut h, "theme-picker");
     h.state_mut().demo_close_overlays();
+    // ⌘-click on an image path: the preview sheet.
+    let image = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/screenshots/main.png"
+    );
+    h.state_mut().demo_open_link(image);
+    std::thread::sleep(Duration::from_millis(1500)); // decoding
+    shot(&mut h, "image-preview");
+    h.state_mut().demo_close_overlays();
     for name in ["GitHub Light", "Dracula", "Tokyo Night", "Catppuccin Mocha"] {
         h.state_mut().demo_theme(name);
         shot(
