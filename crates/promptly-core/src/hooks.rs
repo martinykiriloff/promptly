@@ -54,6 +54,9 @@ pub struct HookEvent {
     pub notification_type: Option<String>,
     #[serde(default)]
     pub prompt: Option<String>,
+    /// On `Stop`: Claude's last message (newer Claude Code versions).
+    #[serde(default)]
+    pub last_assistant_message: Option<String>,
     #[serde(default)]
     pub reason: Option<String>,
     #[serde(default)]

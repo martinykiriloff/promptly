@@ -8,6 +8,7 @@ pub mod commands;
 pub mod config;
 pub mod crash;
 pub mod export;
+pub mod flow;
 pub mod git;
 pub mod hooks;
 pub mod index;

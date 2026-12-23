@@ -81,6 +81,7 @@ pub const LAYOUT: &[(&str, &[Entry])] = &[
             Action("new_claude", "New Claude Session"),
             Action("new_claude_worktree", "New Claude Session in Worktree"),
             Action("new_shell", "New Shell"),
+            Action("new_flow", "New Flow…"),
             Action("fan_out", "Fan Out Tasks…"),
             Separator,
             Action("history", "Resume Session…"),

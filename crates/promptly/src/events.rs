@@ -15,4 +15,6 @@ pub enum AppEvent {
     Submit(PaneId),
     /// Write bytes to a pane (paced input from the composer).
     Input(PaneId, Vec<u8>),
+    /// A flow's command, commit or push finished: flow id, epoch, result.
+    FlowJob(String, u64, promptly_core::flow::JobResult),
 }

@@ -1185,3 +1185,295 @@ fn review_actions_e2e() {
     println!("remote head: {pushed}");
     assert_eq!(pushed.trim(), message.lines().next().unwrap().trim());
 }
+
+/// Stands in for `claude`: sends the hooks Claude Code would, and does the
+/// step named in the prompt. The first build fails the tests and the first
+/// review asks for changes, so both loops run.
+const FAKE_CLAUDE: &str = r#"#!/usr/bin/env python3
+import json, os, re, subprocess, sys, tty
+args = sys.argv[1:]
+log = open(os.environ["FAKE_LOG"], "a")
+settings = json.load(open(args[args.index("--settings") + 1]))
+hook_cmd = settings["hooks"]["Stop"][0]["hooks"][0]["command"]
+def hook(name, **kw):
+    kw.update(hook_event_name=name, cwd=os.getcwd())
+    subprocess.run(["/bin/sh", "-c", hook_cmd], input=json.dumps(kw).encode())
+def count(name):
+    p = os.environ["FAKE_LOG"] + "." + name
+    n = int(open(p).read()) + 1 if os.path.exists(p) else 1
+    open(p, "w").write(str(n))
+    return n
+def turn(prompt):
+    hook("UserPromptSubmit", prompt=prompt)
+    step = re.search(r"\[Promptly flow: (\w+)\]", prompt)
+    step = step.group(1) if step else "typed"
+    n = count(step)
+    print(json.dumps([step, n, os.getcwd(), prompt]), file=log, flush=True)
+    if step == "plan":
+        reply = "Which greeting do you want?"
+    elif step == "typed":
+        reply = "1. Write hello to greeting.txt\n\nRESULT: DONE"
+    elif step == "build":
+        open("greeting.txt", "w").write("helo\n" if n == 1 else "hello\n" * (n - 1))
+        reply = "Wrote it.\nRESULT: DONE"
+    elif step == "review" and n == 1:
+        reply = "greeting.txt:1 say it twice\nVERDICT: CHANGES_REQUESTED"
+    else:
+        reply = "Looks right.\nVERDICT: APPROVE"
+    print(reply.replace("\n", "\r\n"), end="\r\n", flush=True)
+    hook("Stop", last_assistant_message=reply)
+tty.setraw(0)
+os.write(1, b"\x1b[?2004h")
+hook("SessionStart")
+print(json.dumps(["args", args[:-1]]), file=log, flush=True)
+turn(args[-1])
+buf = b""
+while True:
+    buf += os.read(0, 65536)
+    if buf.endswith(b"\r"):
+        text = buf[:-1].decode().replace("\x1b[200~", "").replace("\x1b[201~", "")
+        buf = b""
+        turn(text)
+"#;
+
+/// A flow from task to pushed branch, through both loops and both gates.
+/// Offline by default; `PROMPTLY_REAL_CLAUDE=1` uses your Claude login.
+///   PROMPTLY_TEST_ROOT=<scratch> cargo test -p promptly flow_e2e -- --ignored --nocapture
+#[test]
+#[ignore]
+fn flow_e2e() {
+    use egui_kittest::kittest::Queryable;
+    use promptly_core::flow::{Options, Role, Stage};
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+    let real = std::env::var_os("PROMPTLY_REAL_CLAUDE").is_some();
+    let root = fresh_dir("flow");
+    // The app looks for promptly-ctl next to itself.
+    let exe = std::env::current_exe().unwrap();
+    let ctl = exe.parent().unwrap().join("promptly-ctl");
+    if !ctl.exists() {
+        let built = exe
+            .ancestors()
+            .map(|d| d.join("promptly-ctl"))
+            .find(|p| p.is_file())
+            .expect("cargo build -p promptly-ctl first");
+        std::fs::copy(built, &ctl).unwrap();
+    }
+    let fake = root.join("claude");
+    std::fs::write(&fake, FAKE_CLAUDE).unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let log = root.join("log");
+    let tmp = tempfile::tempdir().unwrap();
+    // SAFETY: test-only setup before any app threads start.
+    unsafe {
+        std::env::set_var("PROMPTLY_DATA_DIR", root.join("data"));
+        std::env::set_var("XDG_CONFIG_HOME", root.join("config"));
+        std::env::set_var("XDG_RUNTIME_DIR", tmp.path().join("run"));
+        std::env::set_var("FAKE_LOG", &log);
+        for k in [
+            "PROMPTLY_CONTROL",
+            "PROMPTLY_SOCKET",
+            "PROMPTLY_TOKEN",
+            "PROMPTLY_SESSION",
+        ] {
+            std::env::remove_var(k);
+        }
+    }
+    if !real {
+        std::fs::create_dir_all(root.join("config/promptly")).unwrap();
+        std::fs::write(
+            root.join("config/promptly/config.toml"),
+            format!("[claude]\nbinary = {:?}\n", fake.to_string_lossy()),
+        )
+        .unwrap();
+    }
+    let (repo, origin) = (root.join("repo"), root.join("origin.git"));
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let o = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            o.status.success(),
+            String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        )
+    };
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(
+        repo.join("test.sh"),
+        "grep -q hello greeting.txt || { echo 'greeting.txt must say hello'; exit 1; }\n",
+    )
+    .unwrap();
+    for a in [
+        &["init", "-q", "-b", "main"][..],
+        &["init", "-q", "--bare", "../origin.git"],
+        &["remote", "add", "origin", "../origin.git"],
+        &["config", "user.name", "t"],
+        &["config", "user.email", "t@example.com"],
+        &["add", "-A"],
+        &["commit", "-qm", "init"],
+        // The worktree resolves a relative remote from elsewhere.
+        &["remote", "set-url", "origin", &origin.to_string_lossy()],
+        &["push", "-q", "origin", "main"],
+    ] {
+        assert!(git(&repo, a).0, "{a:?}");
+    }
+
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1440.0, 900.0))
+        .with_pixels_per_point(2.0)
+        .wgpu()
+        .build_eframe(|cc| App::new(cc));
+    h.ctx.set_os(egui::os::OperatingSystem::Mac);
+    let pump = |h: &mut Harness<'_, App>, secs: f32| {
+        let t0 = Instant::now();
+        while t0.elapsed().as_secs_f32() < secs {
+            h.step();
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    };
+    let shot = |h: &mut Harness<'_, App>, name: &str| {
+        pump(h, 0.5);
+        h.render()
+            .unwrap()
+            .save(root.join(format!("{name}.png")))
+            .unwrap();
+    };
+    pump(&mut h, 1.0);
+    h.state_mut().demo_flow_sheet();
+    shot(&mut h, "sheet");
+    h.key_press(egui::Key::Escape);
+    pump(&mut h, 0.2);
+
+    let mut opts = Options {
+        test: "sh test.sh".into(),
+        accept_edits: true,
+        ..Default::default()
+    };
+    if real {
+        opts.models = Role::ALL.map(|r| (r, "haiku".to_string())).into();
+        start_claude(&mut h, &repo); // a repository you already trust
+    }
+    let id = h
+        .state_mut()
+        .demo_flow(
+            "Add greeting.txt containing the single line: hello",
+            &repo,
+            opts,
+        )
+        .unwrap();
+    let wait = |h: &mut Harness<'_, App>, stage: Stage| {
+        let t0 = Instant::now();
+        loop {
+            pump(h, 0.2);
+            let f = h.state().demo_flow_state(&id).unwrap();
+            if f.stage == stage && f.pause.is_none() {
+                return f;
+            }
+            if let Some(p) = &f.pause
+                && p.note.contains("trust")
+                && let Some(pane) = f
+                    .stage
+                    .role()
+                    .and_then(|r| h.state().demo_flow_pane(&id, r))
+            {
+                println!("{:?}: {}", f.stage, p.note);
+                h.state().demo_type(pane, b"\x1b[B");
+                pump(h, 0.3);
+                h.state().demo_type(pane, b"\r");
+                pump(h, 5.0);
+                continue;
+            }
+            if let Some(p) = f
+                .stage
+                .role()
+                .and_then(|r| h.state().demo_flow_pane(&id, r))
+                && let Some(n) = h
+                    .state()
+                    .demo_permission(p)
+                    .filter(|_| real)
+                    .and_then(|q| q.approve_option())
+            {
+                println!("{:?} asked for permission", f.stage);
+                h.state_mut().demo_answer(p, n);
+                pump(h, 1.0);
+                continue;
+            }
+            if f.pause.is_some() || t0.elapsed() > Duration::from_secs(300) {
+                h.render().unwrap().save(root.join("stuck.png")).unwrap();
+                panic!(
+                    "wanted {stage:?}, at {:?}: {} ({})",
+                    f.stage,
+                    f.status(),
+                    root.display()
+                );
+            }
+        }
+    };
+    if !real {
+        // A question holds the flow; answering it in the session is enough.
+        let t0 = Instant::now();
+        while h.state().demo_flow_state(&id).unwrap().pause.is_none() {
+            assert!(t0.elapsed() < Duration::from_secs(30), "no question");
+            pump(&mut h, 0.1);
+        }
+        let plan = h.state().demo_flow_pane(&id, Role::Plan).unwrap();
+        h.state_mut().demo_send(plan, "hello");
+        while h.state().demo_flow_state(&id).unwrap().pause.is_some() {
+            assert!(t0.elapsed() < Duration::from_secs(30), "answer ignored");
+            pump(&mut h, 0.1);
+        }
+    }
+    let f = wait(&mut h, Stage::PlanCheck);
+    assert!(f.plan.is_some_and(|p| !p.contains("RESULT")));
+    shot(&mut h, "plan");
+    h.get_by_label("Approve plan").click();
+    let f = wait(&mut h, Stage::Approve);
+    shot(&mut h, "approve");
+    h.state_mut().demo_board("board", None);
+    shot(&mut h, "board");
+    assert_eq!(f.test.as_ref().unwrap().code, Some(0));
+    let pushed = format!("refs/heads/{}", f.branch);
+    assert!(
+        !git(&origin, &["rev-parse", "--verify", "-q", &pushed]).0,
+        "pushed before approval"
+    );
+    assert!(!repo.join("greeting.txt").exists(), "touched the checkout");
+    if !real {
+        let log = std::fs::read_to_string(&log).unwrap();
+        println!("{log}");
+        let steps: Vec<String> = log
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .filter(|v| v[0] != "args")
+            .map(|v| v[0].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            steps,
+            [
+                "plan", "typed", "build", "build", "review", "build", "review"
+            ]
+        );
+        assert_eq!(f.sessions.len(), 3);
+        // Quit and reopen: the approval is still waiting.
+        drop(h);
+        h = Harness::builder()
+            .with_size(egui::vec2(1440.0, 900.0))
+            .with_pixels_per_point(2.0)
+            .wgpu()
+            .build_eframe(|cc| App::new(cc));
+        assert_eq!(h.state().demo_flow_state(&id).unwrap().commit, f.commit);
+    }
+    h.state_mut().demo_flow_open(&id);
+    pump(&mut h, 0.3);
+    h.get_by_label("Approve and open pull request").click();
+    let f = wait(&mut h, Stage::Done);
+    assert_eq!(
+        git(&origin, &["rev-parse", &pushed]).1,
+        f.commit.unwrap().head
+    );
+    shot(&mut h, "done");
+    println!("shots in {}", root.display());
+}

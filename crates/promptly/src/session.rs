@@ -67,6 +67,17 @@ pub struct SessionMeta {
     pub token_series: promptly_core::usage::Series,
     /// Claude's process, newest last: prompts, thinking, tool calls, replies.
     pub steps: VecDeque<promptly_core::transcript::Step>,
+    /// The step this session does in an unfinished flow. Its turns go to
+    /// `Core::flow_events`, and finishing one isn't news for the user.
+    pub flow: Option<&'static str>,
+}
+
+/// What a flow needs to know from its sessions.
+#[derive(Debug, Clone)]
+pub enum FlowEvent {
+    Prompt(String),
+    /// A turn ended, with Claude's last message if the CLI sent it.
+    Turn(Option<String>),
 }
 
 impl SessionMeta {
@@ -103,6 +114,7 @@ impl SessionMeta {
             cost_series: promptly_core::usage::Series::with_cap(2000),
             token_series: promptly_core::usage::Series::with_cap(2000),
             steps: VecDeque::new(),
+            flow: None,
         }
     }
 
@@ -121,6 +133,13 @@ impl SessionMeta {
     }
 
     pub fn display_name(&self) -> String {
+        match self.flow {
+            Some(step) => format!("{step}: {}", self.own_name()),
+            None => self.own_name(),
+        }
+    }
+
+    fn own_name(&self) -> String {
         // Claude Code prefixes its title with a spinner glyph ("✳ Fix bug");
         // the sidebar already shows state, so drop leading symbols.
         let title = self
@@ -240,6 +259,8 @@ impl DailySpend {
 pub struct Core {
     pub sessions: BTreeMap<PaneId, SessionMeta>,
     pub attention: AttentionQueue,
+    /// What flow sessions did since the UI thread last looked.
+    pub flow_events: Vec<(PaneId, FlowEvent)>,
     pub policy: NotifyPolicy,
     pub notifications_enabled: bool,
     /// The pane the user is looking at, if the window has focus.
@@ -271,6 +292,7 @@ impl Core {
         Self {
             sessions: BTreeMap::new(),
             attention: AttentionQueue::default(),
+            flow_events: vec![],
             policy: NotifyPolicy::default(),
             notifications_enabled: true,
             focused: None,
@@ -447,6 +469,16 @@ impl Core {
             meta.display_name(),
         );
         let is_claude = meta.is_claude();
+        if meta.flow.is_some()
+            && matches!(
+                tr.to,
+                SessionState::Done | SessionState::Idle | SessionState::WaitingInput
+            )
+        {
+            // The flow says when it needs someone.
+            self.attention.remove(pane);
+            return None;
+        }
         self.attention.update(AttentionItem {
             session: pane,
             state: tr.to,
@@ -605,6 +637,17 @@ impl ClaudeLink {
                             meta.change_seq += 1;
                         }
                         let tr = meta.tracker.on_hook(&ev);
+                        let flow_event = match ev.hook_event_name.as_str() {
+                            _ if meta.flow.is_none() => None,
+                            "UserPromptSubmit" => {
+                                Some(FlowEvent::Prompt(ev.prompt.unwrap_or_default()))
+                            }
+                            "Stop" => Some(FlowEvent::Turn(ev.last_assistant_message)),
+                            _ => None,
+                        };
+                        if let Some(e) = flow_event {
+                            c.flow_events.push((pane, e));
+                        }
                         c.apply(pane, tr)
                     }
                     Incoming::Statusline(v) => {

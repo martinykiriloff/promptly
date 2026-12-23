@@ -95,10 +95,33 @@ into a live view:
   remove a worktree that has uncommitted changes, and it always keeps the branch.
 - **Fan out (⇧⌘F).** Paste a task list and get one Claude session per line, each in
   its own worktree, shown in a live grid.
+- **Flows (⇧⌘L).** Hand over a whole task: see [below](#flows-from-task-to-pull-request).
 - **Splits and tabs.**
 - **All sessions (⌘G)** as a board (*Needs you*, *Working*, *Done*) with approve
   buttons on cards and a details panel with live activity, as a list, or as live
   previews of every terminal.
+
+### Flows: from task to pull request
+
+Describe a task and Promptly takes it through **Plan → Build → Test → Review → You →
+Ship**, in its own git worktree and branch:
+
+- **Each step is a real Claude Code session** you can open, watch and type into. If you
+  type, the flow waits until you continue it. Permission prompts still come to you.
+- **You agree the plan first** (optional), by approving it or sending it back with a
+  comment.
+- **Failed tests and review comments go back to Build** by themselves, up to twice each.
+  Then you decide.
+- **The reviewer is a separate session**, so Build never reviews its own work.
+- **Nothing is pushed until you approve.** You see the test result, the review, the diff
+  and the cost first. Promptly pushes only the commit you approved; if the branch changed
+  since, it's tested and reviewed again.
+- **Anything unclear stops the flow**: a question, a blocked step, a command that can't
+  run. It shows up in *Needs you* and on ⌘J.
+
+Set the test command, an optional setup command (such as `npm ci`) and a model per step
+when you start a flow. Promptly remembers them for each repository. Flows need Claude
+Code's hooks, so they aren't available in transcript-only mode.
 
 ### Review without leaving the terminal
 
@@ -291,6 +314,7 @@ On Linux, *⌘* means **Ctrl+Shift**, because plain Ctrl belongs to the terminal
 | New Claude session in a worktree | ⇧⌘N |
 | New shell | ⌘T |
 | Fan out tasks | ⇧⌘F |
+| New flow | ⇧⌘L |
 | Jump to next session that needs you | ⌘J |
 | Usage dashboard | ⌘U |
 | Review pane | ⌘E |

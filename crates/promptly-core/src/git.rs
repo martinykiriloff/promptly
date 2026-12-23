@@ -35,6 +35,31 @@ pub fn is_dirty(dir: &Path) -> Option<bool> {
     run_stdout(git(dir).args(["status", "--porcelain"])).map(|s| !s.is_empty())
 }
 
+/// The full hash of HEAD.
+pub fn head(dir: &Path) -> Option<String> {
+    run_stdout(git(dir).args(["rev-parse", "--verify", "--quiet", "HEAD"]))
+}
+
+/// Uncommitted changes to tracked files (new files don't count).
+pub fn tracked_changes(dir: &Path) -> Option<bool> {
+    run_stdout(git(dir).args(["status", "--porcelain", "--untracked-files=no"]))
+        .map(|s| !s.is_empty())
+}
+
+pub fn has_origin(dir: &Path) -> bool {
+    run_stdout(git(dir).args(["remote", "get-url", "origin"])).is_some()
+}
+
+/// Files changed, lines added and lines removed between two commits.
+pub fn shortstat(dir: &Path, from: &str, to: &str) -> Option<(u32, u32, u32)> {
+    let out = run_stdout(git(dir).args(["diff", "--numstat", from, to]))?;
+    Some(out.lines().fold((0, 0, 0), |(f, a, r), l| {
+        // Binary files have "-" for both counts.
+        let mut n = l.split('\t').map(|n| n.parse().unwrap_or(0));
+        (f + 1, a + n.next().unwrap_or(0), r + n.next().unwrap_or(0))
+    }))
+}
+
 /// `promptly/<slug>` branch naming; slug keeps `[a-z0-9-]`.
 pub fn branch_slug(name: &str) -> String {
     let mut s: String = name
@@ -529,6 +554,9 @@ fn pr_url_for(remote: &str, branch: &str, base: &str) -> Option<String> {
         rest.split_once('/')?
     };
     let host = host.split(':').next()?;
+    if host.is_empty() {
+        return None; // a folder on this machine
+    }
     if host.contains("gitlab") {
         Some(format!(
             "https://{host}/{path}/-/merge_requests/new?merge_request%5Bsource_branch%5D={branch}&merge_request%5Btarget_branch%5D={base}"

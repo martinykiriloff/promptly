@@ -1,6 +1,11 @@
 //! The main window: sessions + attention queue on the left, terminal panes
 //! (with docked composer) in the middle, review pane on the right.
 
+#[path = "flow_view.rs"]
+mod flow_view;
+#[path = "flows.rs"]
+mod flows;
+
 use egui::{Color32, FontId, Key, KeyboardShortcut, Modifiers, RichText};
 use parking_lot::Mutex;
 use promptly_core::config::{self, Config};
@@ -50,6 +55,12 @@ pub struct NewSession {
     pub split: Option<bool>,
     /// Claude account id; `None` uses the active account.
     pub account: Option<String>,
+    /// Run in this existing worktree of `cwd`'s repository.
+    pub in_worktree: Option<git::Worktree>,
+    /// Extra `claude` arguments, after the profile's.
+    pub args: Vec<String>,
+    /// The step it does in a flow; opens behind what's on screen.
+    pub flow: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -67,6 +78,7 @@ enum Action {
     ToggleGrid,
     History,
     FanOut,
+    NewFlow,
     Search,
     Settings,
     EventLog,
@@ -151,6 +163,12 @@ const ACTIONS: &[(Action, &str, &str, &str)] = &[
         "history",
         "Search and resume past sessions",
         "primary+r",
+    ),
+    (
+        Action::NewFlow,
+        "new_flow",
+        "New flow: plan, build, test, review, approve",
+        "primary+shift+l",
     ),
     (
         Action::FanOut,
@@ -377,6 +395,7 @@ pub struct App {
     palette: Option<Palette>,
     history: Option<HistoryPicker>,
     fanout: Option<FanOut>,
+    flows: flows::Flows,
     /// Plain-English request being turned into a command (shell panes).
     ask: Option<crate::ask::Ask>,
     /// Commands the user's shell knows; filled in the background.
@@ -599,6 +618,7 @@ impl App {
             palette: None,
             history: None,
             fanout: None,
+            flows: flows::Flows::load(),
             ask: None,
             known_commands: Arc::default(),
             ai_commands: true,
@@ -856,7 +876,10 @@ impl App {
                             .unwrap_or_else(|| format!("session-{id}"))
                     })
             });
-            if let Some(name) = wt_name {
+            if let Some(wt) = req.in_worktree.clone() {
+                cwd = wt.path.clone();
+                worktree = Some(wt);
+            } else if let Some(name) = wt_name {
                 match git::create_worktree(&cwd, &name) {
                     Ok(wt) => {
                         cwd = wt.path.clone();
@@ -870,6 +893,7 @@ impl App {
             }
             let session_id = req.resume.clone().unwrap_or_else(util::new_uuid);
             let mut args = config::claude_args(&self.cfg, profile.as_ref());
+            args.extend(req.args.iter().cloned());
             args.extend(account.session_args());
             if let Some(r) = &req.resume {
                 args.extend(["--resume".into(), r.clone()]);
@@ -939,6 +963,7 @@ impl App {
             let mut meta = SessionMeta::new(kind.clone(), cwd.clone());
             meta.account = account.id.clone();
             meta.worktree = worktree;
+            meta.flow = req.flow;
             meta.hooks_injected = link.is_some();
             meta.transcript_path = transcript.clone();
             self.core.lock().sessions.insert(id, meta);
@@ -993,10 +1018,14 @@ impl App {
                     panes: vec![id],
                     vertical: false,
                 });
-                self.active_tab = self.tabs.len() - 1;
+                if req.flow.is_none() {
+                    self.active_tab = self.tabs.len() - 1;
+                }
             }
         }
-        self.focus(id);
+        if req.flow.is_none() {
+            self.focus(id);
+        }
         self.refresh_branch(id);
         Ok(id)
     }
@@ -1008,6 +1037,7 @@ impl App {
             self.focus_terminal = true;
             self.grid_mode = false;
             self.usage_mode = false;
+            self.flows.open = None;
         }
     }
 
@@ -1170,6 +1200,7 @@ impl App {
                         e.pane.write(b"\r".as_slice());
                     }
                 }
+                AppEvent::FlowJob(id, epoch, result) => self.on_flow_job(&id, epoch, result),
                 AppEvent::IndexRefreshed => {
                     if let Some(h) = self.history.as_mut() {
                         h.dirty = true;
@@ -1391,10 +1422,18 @@ impl App {
                     .attention
                     .ranked()
                     .first()
-                    .map(|i| i.session);
-                match next {
-                    Some(id) => self.open_session(id),
-                    None => self.toast("No session needs you"),
+                    .map(|i| (i.session, i.state));
+                let flow = self.flows.waiting().next().map(|f| f.id.clone());
+                match (next, flow) {
+                    // Work held up on an answer first, then flows, then news.
+                    (Some((id, st)), flow)
+                        if flow.is_none()
+                            || st.urgency() >= SessionState::WaitingInput.urgency() =>
+                    {
+                        self.open_session(id)
+                    }
+                    (_, Some(id)) => self.show_flow(&id),
+                    _ => self.toast("No session needs you"),
                 }
             }
             Action::ToggleReview => {
@@ -1414,6 +1453,7 @@ impl App {
                 self.review_full = !self.review_full;
                 self.grid_mode = false;
                 self.usage_mode = false;
+                self.flows.open = None;
             }
             Action::ToggleComposer => {
                 self.composer_open = !self.composer_open;
@@ -1423,6 +1463,7 @@ impl App {
             Action::ToggleGrid => {
                 self.grid_mode = !self.grid_mode;
                 self.usage_mode = false;
+                self.flows.open = None;
             }
             Action::History => {
                 self.history = Some(HistoryPicker {
@@ -1432,6 +1473,7 @@ impl App {
                     dirty: true,
                 })
             }
+            Action::NewFlow => self.open_flow_sheet(),
             Action::FanOut => {
                 self.fanout = Some(FanOut {
                     tasks: String::new(),
@@ -1485,6 +1527,9 @@ impl App {
                 });
                 match wt {
                     None => self.toast("This session has no worktree"),
+                    Some(wt) if self.flows.store.using(&wt.path).is_some() => {
+                        self.toast("A flow is using this worktree. Stop the flow first.")
+                    }
                     Some(wt) => match git::remove_worktree(&wt) {
                         Ok(()) => {
                             self.toast(format!("Removed worktree; branch {} kept", wt.branch));
@@ -1517,6 +1562,7 @@ impl App {
             Action::Usage => {
                 self.usage_mode = !self.usage_mode;
                 self.grid_mode = false;
+                self.flows.open = None;
             }
             Action::SwitchAccount => {
                 let next = {
@@ -1634,6 +1680,7 @@ impl App {
                     PaneKind::Claude { session_id } => NewSession {
                         cwd: Some(p.cwd),
                         claude: true,
+                        args: self.args_for_session(&session_id),
                         resume: Some(session_id),
                         split,
                         account: p.account,
@@ -2732,6 +2779,7 @@ impl App {
             }
             ui.separator();
             for (label, action) in [
+                ("New Flow…", Action::NewFlow),
                 ("Fan Out Tasks…", Action::FanOut),
                 ("Resume Session…", Action::History),
             ] {
@@ -2745,7 +2793,8 @@ impl App {
         ui.add_space(6.0);
 
         // Destinations other than a single session.
-        let needs_you = self.core.lock().attention.ranked().len();
+        let waiting_flows = self.flows.waiting().count();
+        let needs_you = self.core.lock().attention.ranked().len() + waiting_flows;
         let board = kit::sidebar_item(
             ui,
             Icon::Grid,
@@ -2766,9 +2815,10 @@ impl App {
 
         let c = self.core.lock();
         let ranked = c.attention.ranked();
-        if !ranked.is_empty() {
+        let mut open_flow: Option<String> = None;
+        if needs_you > 0 {
             ui.add_space(8.0);
-            kit::section_header(ui, "Needs You", Some(ranked.len()), theme::AMBER());
+            kit::section_header(ui, "Needs You", Some(needs_you), theme::AMBER());
             for item in ranked {
                 let Some(m) = c.sessions.get(&item.session) else {
                     continue;
@@ -2800,6 +2850,21 @@ impl App {
                     focus = Some(item.session);
                 }
             }
+        }
+
+        open_flow = open_flow.or(self.flow_rows(ui, self.flows.waiting(), true));
+        let flows = &self.flows.store.flows;
+        if !flows.is_empty() {
+            ui.add_space(8.0);
+            kit::section_header(ui, "Flows", Some(flows.len()), theme::MUTED());
+            // Newest first; the rest are on their own once finished ones go.
+            let clicked = egui::ScrollArea::vertical()
+                .id_salt("flows")
+                .max_height(168.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| self.flow_rows(ui, flows.iter().rev(), false))
+                .inner;
+            open_flow = open_flow.or(clicked);
         }
 
         ui.add_space(8.0);
@@ -2936,7 +3001,9 @@ impl App {
                                     Icon::Terminal
                                 }),
                                 trailing: trailing.as_deref(),
-                                active: self.active == Some(*id) && !self.grid_mode,
+                                active: self.active == Some(*id)
+                                    && !self.grid_mode
+                                    && self.flows.open.is_none(),
                                 accent: None,
                             },
                         );
@@ -2995,6 +3062,9 @@ impl App {
                 }
             });
         drop(c);
+        if let Some(id) = open_flow {
+            self.show_flow(&id);
+        }
         if let Some(id) = switch_to {
             self.switch_account(&id);
         }
@@ -4473,6 +4543,7 @@ impl App {
         for (icon, label, a) in [
             (Icon::Terminal, "New shell", Action::NewShell),
             (Icon::Clock, "Resume a session", Action::History),
+            (Icon::Check, "New flow", Action::NewFlow),
             (Icon::Fork, "Fan out tasks", Action::FanOut),
         ] {
             let sc = self.sc(a);
@@ -4613,6 +4684,9 @@ impl App {
             });
         });
         ui.add_space(12.0);
+        if self.board_view != BoardView::Sessions {
+            self.flow_cards(ui);
+        }
         let mut open = None;
         let mut answer: Option<(PaneId, u8)> = None;
         let body = ui.available_rect_before_wrap();
@@ -5451,6 +5525,8 @@ impl App {
             }
         }
 
+        self.flow_sheet_ui(ctx);
+
         // Fan-out
         if let Some(f) = self.fanout.as_mut() {
             let mut launch = false;
@@ -5528,6 +5604,7 @@ impl App {
                     });
                 }
                 self.grid_mode = true;
+                self.flows.open = None;
             } else if close {
                 self.fanout = None;
             }
@@ -6838,6 +6915,7 @@ impl eframe::App for App {
         // Runs even while the window is hidden: PTY, control and query events
         // keep flowing without a visible frame.
         self.process_events();
+        self.tick_flows(ctx);
         let window_focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         self.core.lock().focused = if window_focused { self.active } else { None };
         // Re-read account identities now and then, so a `/login` in a new
@@ -6900,6 +6978,7 @@ impl eframe::App for App {
         let overlay_open = self.palette.is_some()
             || self.history.is_some()
             || self.fanout.is_some()
+            || self.flows.sheet.is_some()
             || self.paste_review.is_some()
             || self.preview.is_some();
         if !overlay_open {
@@ -6955,7 +7034,7 @@ impl eframe::App for App {
                     );
                 });
         }
-        let waiting = self.core.lock().attention.len();
+        let waiting = self.core.lock().attention.len() + self.flows.waiting().count();
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(if waiting > 0 {
             format!("Promptly ({waiting})")
         } else {
@@ -6994,6 +7073,7 @@ impl eframe::App for App {
             && self.thinking_open
             && !self.grid_mode
             && !self.usage_mode
+            && self.flows.open.is_none()
             && !(self.review_open && self.review_full)
         {
             egui::Panel::right("thinking")
@@ -7004,7 +7084,12 @@ impl eframe::App for App {
                 .show(ui, |ui| self.thinking_ui(ui));
         }
 
-        if self.review_open && !self.review_full && !self.grid_mode && !self.usage_mode {
+        if self.review_open
+            && !self.review_full
+            && !self.grid_mode
+            && !self.usage_mode
+            && self.flows.open.is_none()
+        {
             egui::Panel::right("review")
                 .resizable(true)
                 .default_size(720.0)
@@ -7016,6 +7101,7 @@ impl eframe::App for App {
         if self.composer_open
             && !self.grid_mode
             && !self.usage_mode
+            && self.flows.open.is_none()
             && !(self.review_open && self.review_full)
             && self.active.is_some()
         {
@@ -7126,6 +7212,8 @@ impl eframe::App for App {
                 self.usage_view(ui);
             } else if self.grid_mode {
                 self.grid(ui);
+            } else if self.flows.open.is_some() {
+                self.flow_page(ui);
             } else if self.review_open && self.review_full {
                 ui.painter()
                     .rect_filled(ui.max_rect(), 0.0, t::BG_SIDEBAR());
@@ -7475,6 +7563,33 @@ impl App {
 
     pub fn demo_export(&self, id: PaneId) -> Result<PathBuf, String> {
         self.export_session(id)
+    }
+
+    pub fn demo_flow(
+        &mut self,
+        task: &str,
+        repo: &Path,
+        opts: promptly_core::flow::Options,
+    ) -> Result<String, String> {
+        let id = self.start_flow(task, repo, opts)?;
+        self.show_flow(&id);
+        Ok(id)
+    }
+
+    pub fn demo_flow_state(&self, id: &str) -> Option<promptly_core::flow::Flow> {
+        self.flows.store.get(id).cloned()
+    }
+
+    pub fn demo_flow_pane(&self, id: &str, role: promptly_core::flow::Role) -> Option<PaneId> {
+        self.flow_pane(self.flows.store.get(id)?, role)
+    }
+
+    pub fn demo_flow_open(&mut self, id: &str) {
+        self.show_flow(id);
+    }
+
+    pub fn demo_flow_sheet(&mut self) {
+        self.run(Action::NewFlow);
     }
 
     pub fn demo_board(&mut self, view: &str, pick: Option<PaneId>) {
